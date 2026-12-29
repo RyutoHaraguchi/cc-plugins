@@ -80,6 +80,10 @@ class StoreCase(unittest.TestCase):
         entry = inbox.Entry(f"{next(self.file_numbers)}.json", kind, body)
         self.store.import_report(self.store.task(task_id), entry)
 
+    def report_failure(self, task_id, body):
+        self.import_report(task_id, model.FAIL, body)
+        self.store.raise_attention(self.store.task(task_id), model.FAILED, body)
+
     def read_request(self, task_id):
         notices = self.store.undelivered_notices(self.store.task(task_id)["run_id"])
         self.store.mark_delivered([row["id"] for row in notices if row["task_id"] == task_id])

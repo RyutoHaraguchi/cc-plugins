@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from support import Crash, EngineCase
 
@@ -699,6 +700,115 @@ class RetryAndCancel(EngineCase):
         self.rex.launch(session="", cwd="", label=f"rexh:{task_id}:1", title="", env={}, command=[])
         close_worker(self.store, self.rex, self.store.task(task_id))
         self.assertEqual(self.rex.tabs, {})
+
+
+class ReportsNeverTold(EngineCase):
+    def start(self, **options):
+        task_id = self.add_task(edits=False, **options)
+        self.drive()
+        self.work(task_id)
+        return task_id
+
+    def late(self, task_id):
+        notices = self.store.undelivered_notices(self.run_id)
+        return [row["body"] for row in notices if (row["task_id"], row["kind"]) == (task_id, model.REPORT_LATE)]
+
+    def die_after_import(self, task_id, kind, body):
+        self.report(task_id, kind, body)
+        with mock.patch.object(inbox, "discard", side_effect=Crash), self.assertRaises(Crash):
+            self.engine.tick()
+        self.engine = self.start_engine()
+
+    def test_a_report_whose_import_was_cut_short_is_told_by_cancel(self):
+        task_id = self.start()
+        self.die_after_import(task_id, "fail", "止めて")
+        self.store.cancel(task_id)
+        self.assertEqual(self.late(task_id), ["止めて"])
+        self.drive()
+        self.assertEqual(self.late(task_id), ["止めて"])
+
+    def test_a_report_whose_import_was_cut_short_is_told_by_retry(self):
+        task_id = self.start()
+        self.tab(task_id).state = model.BLOCKED
+        self.drive()
+        self.die_after_import(task_id, "done", "できた")
+        self.store.retry(self.store.task(task_id), None)
+        self.assertEqual(self.late(task_id), ["できた"])
+
+    def test_reports_overtaken_by_a_newer_one_are_told_at_completion(self):
+        for verify in (None, "make test"):
+            with self.subTest(verify=verify):
+                task_id = self.start(verify=verify)
+                self.report(task_id, "ask", "どちら?")
+                self.report(task_id, "done", "決めて進めた")
+                self.rest(task_id)
+                if verify is None:
+                    self.assertEqual(self.late(task_id), [])
+                    self.approve(task_id)
+                self.assertEqual((self.state(task_id), self.late(task_id)), (model.DONE, ["どちら?"]))
+
+    def test_a_report_set_aside_when_the_worker_vanished_is_told_by_retry(self):
+        task_id = self.start()
+        self.report(task_id, "ask", "どちら?")
+        self.drive()
+        self.store.answer(task_id, "左")
+        self.report(task_id, "done", "待たずに終えた")
+        self.rex.tabs.clear()
+        self.drive()
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.EXITED))
+        self.store.retry(self.store.task(task_id), None)
+        self.assertEqual(self.late(task_id), ["待たずに終えた"])
+
+    def test_a_report_still_being_verified_is_told_by_cancel(self):
+        task_id = self.start(verify="make test")
+        self.engine.spawn = lambda home, verification_id: self.store.claim_verification(verification_id, 1)
+        self.engine.is_running = lambda home, verification_id: True
+        self.report(task_id, "done", "できた")
+        self.rest(task_id)
+        self.assertEqual(self.state(task_id), model.VERIFYING)
+        self.store.cancel(task_id)
+        self.assertEqual(self.late(task_id), ["できた"])
+
+    def test_reports_already_told_or_judged_by_a_verification_are_not_told_again(self):
+        def approval_reopened():
+            task_id = self.start()
+            self.complete(task_id)
+            self.work(task_id)
+            self.assertEqual(self.state(task_id), model.RUNNING)
+            return task_id
+
+        def question():
+            task_id = self.start()
+            self.report(task_id, "ask")
+            self.drive()
+            return task_id
+
+        def failure():
+            task_id = self.start()
+            self.report(task_id, "fail")
+            self.drive()
+            return task_id
+
+        def verification_failed():
+            self.exit_codes = [1, 1, 1]
+            task_id = self.start(verify="make test")
+            for _ in range(3):
+                self.complete(task_id)
+            self.assertEqual(self.state(task_id), (model.ATTENTION, model.VERIFY_FAILED))
+            return task_id
+
+        for prepare in (approval_reopened, question, failure, verification_failed):
+            with self.subTest(prepare.__name__):
+                task_id = prepare()
+                self.store.cancel(task_id)
+                self.assertEqual(self.late(task_id), [])
+
+    def test_a_pass_after_a_send_back_tells_nothing_more(self):
+        self.exit_codes = [1, 0]
+        task_id = self.start(verify="make test")
+        for _ in range(2):
+            self.complete(task_id)
+        self.assertEqual((self.state(task_id), self.notices()), (model.DONE, []))
 
 
 class Wait(EngineCase):

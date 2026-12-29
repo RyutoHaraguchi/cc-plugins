@@ -13,7 +13,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequenc
 from . import model
 from .inbox import Entry
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA = f"""
 CREATE TABLE runs (
   id TEXT PRIMARY KEY CHECK (id NOT GLOB '*[^a-z0-9]*'),
@@ -74,7 +74,8 @@ CREATE TABLE reports (
   kind TEXT NOT NULL CHECK (kind IN ('done', 'ask', 'fail')),
   body TEXT NOT NULL,
   created_at REAL NOT NULL,
-  handled_at REAL
+  handled_at REAL,
+  told_at REAL
 );
 CREATE INDEX reports_by_task ON reports(task_id, attempt);
 CREATE TABLE imported_files (
@@ -361,10 +362,13 @@ class Store:
         )
 
     def _move(self, task_id: str, target: str, reason: Optional[str] = None, detail: Optional[str] = None) -> None:
-        model.check_transition(self.task(task_id)["state"], target)
+        task = self.task(task_id)
+        model.check_transition(task["state"], target)
         self._db.execute(
             "UPDATE tasks SET state = ?, reason = ?, detail = ? WHERE id = ?", (target, reason, detail, task_id)
         )
+        if target in model.ATTEMPT_OVER:
+            self._tell_late_reports(task)
 
     def _expect(self, seen: Mapping[str, Any]) -> sqlite3.Row:
         current = self.task(seen["id"])
@@ -385,6 +389,29 @@ class Store:
         self._db.execute(
             "UPDATE reports SET handled_at = ? WHERE task_id = ? AND attempt = ? AND handled_at IS NULL",
             (self.now(), task["id"], task["attempt"]),
+        )
+
+    def _mark_told(self, report: Mapping[str, Any]) -> None:
+        self._db.execute("UPDATE reports SET told_at = ? WHERE id = ?", (self.now(), report["id"]))
+
+    def _tell_report(self, task: Mapping[str, Any], kind: str, report: Mapping[str, Any]) -> None:
+        self._notify(task, kind, report["body"])
+        self._mark_told(report)
+
+    def _tell_late_reports(self, task: Mapping[str, Any]) -> None:
+        untold = self._all(
+            "SELECT * FROM reports WHERE task_id = ? AND attempt = ? AND told_at IS NULL ORDER BY id",
+            task["id"],
+            task["attempt"],
+        )
+        for report in untold:
+            self._tell_report(task, model.REPORT_LATE, report)
+
+    def _last_done(self, task: Mapping[str, Any]) -> sqlite3.Row:
+        return self._one(
+            "SELECT * FROM reports WHERE task_id = ? AND attempt = ? AND kind = 'done' ORDER BY id DESC LIMIT 1",
+            task["id"],
+            task["attempt"],
         )
 
     def _set_turn(self, task: Mapping[str, Any], turn: str) -> None:
@@ -514,6 +541,8 @@ class Store:
             task = self._expect(seen)
             if turn is not None:
                 self._set_turn(task, turn)
+            if reason == model.FAILED:
+                self._mark_told(self.pending_report(task))
             if reason in (model.FAILED, model.EXITED):
                 self._handle_reports(task)
             self._raise_attention(task, reason, detail)
@@ -522,11 +551,7 @@ class Store:
         with self._write():
             task = self._expect(seen)
             if task["state"] in (model.VERIFYING, model.APPROVAL):
-                self._db.execute(
-                    "UPDATE reports SET handled_at = NULL WHERE id = ("
-                    " SELECT max(id) FROM reports WHERE task_id = ? AND attempt = ? AND kind = 'done')",
-                    (task["id"], task["attempt"]),
-                )
+                self._db.execute("UPDATE reports SET handled_at = NULL WHERE id = ?", (self._last_done(task)["id"],))
             self._resume(task, turn)
 
     def _resume(self, task: Mapping[str, Any], turn: str) -> None:
@@ -541,7 +566,7 @@ class Store:
             self._handle_reports(task)
             self._set_turn(task, turn)
             self._move(task["id"], model.ASKING)
-            self._notify(task, model.ASK, question["body"])
+            self._tell_report(task, model.ASK, question)
 
     def finish_turn(self, seen: Mapping[str, Any]) -> None:
         with self._write():
@@ -551,7 +576,7 @@ class Store:
             self._set_turn(task, model.ENDED)
             if not task["verify"]:
                 self._move(task["id"], model.APPROVAL)
-                self._notify(task, model.APPROVAL, report["body"])
+                self._tell_report(task, model.APPROVAL, report)
                 return
             self._move(task["id"], model.VERIFYING)
             verification_id = self._insert(
@@ -612,11 +637,11 @@ class Store:
                     (self.now() + model.START_SECONDS, task["id"], task["attempt"]),
                 )
             elif current["state"] in model.ATTEMPT_OVER or current["attempt"] != task["attempt"]:
-                self._add_report(task, entry, handled_at=self.now())
-                self._notify(task, model.REPORT_LATE, entry.body)
+                self._add_report(task, entry)
+                self._tell_late_reports(task)
                 return True
             else:
-                self._add_report(task, entry, handled_at=None)
+                self._add_report(task, entry)
                 if model.reopens(entry.kind, current["state"], current["reason"]):
                     self._resume(task, model.RUNNING)
                 if entry.kind == model.DONE:
@@ -624,7 +649,7 @@ class Store:
                 return True
             return False
 
-    def _add_report(self, task: Mapping[str, Any], entry: Entry, handled_at: Optional[float]) -> None:
+    def _add_report(self, task: Mapping[str, Any], entry: Entry) -> None:
         self._insert(
             "reports",
             task_id=task["id"],
@@ -632,7 +657,6 @@ class Store:
             kind=entry.kind,
             body=entry.body,
             created_at=self.now(),
-            handled_at=handled_at,
         )
 
     def _notify_once(self, task: Mapping[str, Any], kind: str, body: str) -> None:
@@ -700,7 +724,6 @@ class Store:
         with self._write():
             task = self.check_retry(self._expect(seen)["id"])
             self._move(task["id"], model.WAITING)
-            self._handle_reports(task)
             self._db.execute("UPDATE tasks SET rejections = 0, note = ? WHERE id = ?", (note, task["id"]))
 
     def cancel(self, task_id: str) -> list[sqlite3.Row]:
@@ -862,6 +885,7 @@ class Store:
     def settle_verification(self, seen: Mapping[str, Any], failure: Optional[str]) -> None:
         with self._write():
             task = self._expect(seen)
+            self._mark_told(self._last_done(task))
             if failure is None:
                 self._move(task["id"], model.DONE)
             elif task["rejections"] < model.MAX_SEND_BACKS:
