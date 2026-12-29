@@ -1,0 +1,547 @@
+import unittest
+
+from support import Crash, EngineCase
+
+from rexhlib import engine as engine_module
+from rexhlib import model
+from rexhlib.engine import close_worker
+from rexhlib.rexio import RexError, RexNotFound
+
+
+class HappyPath(EngineCase):
+    def test_runs_verifies_closes_the_tab_and_starts_the_dependent(self):
+        first = self.add_task("first", verify="make test")
+        second = self.add_task("second", after=[first], verify="make test")
+        self.drive()
+        self.assertEqual((self.state(first), self.state(second)), (model.RUNNING, model.WAITING))
+        self.complete(first)
+        self.assertEqual((self.state(first), self.state(second)), (model.DONE, model.RUNNING))
+        self.assertIsNone(self.tab(first))
+        self.complete(second)
+        self.assertEqual(self.engine.wait().kind, engine_module.ALL_DONE)
+        self.assertEqual(self.rex.tabs, {})
+        self.assertEqual(self.notices(), [])
+
+    def test_verification_starts_only_after_the_turn_ends(self):
+        task_id = self.add_task(verify="make test")
+        self.drive()
+        self.work(task_id)
+        self.report(task_id)
+        self.drive(30)
+        self.assertEqual((self.state(task_id), self.verified), (model.RUNNING, []))
+        self.rest(task_id, 3)
+        self.assertEqual(self.verified, [])
+        self.drive(5)
+        self.assertEqual(self.state(task_id), model.DONE)
+
+    def test_a_pause_shorter_than_three_seconds_is_not_the_end(self):
+        task_id = self.add_task(verify="make test")
+        self.drive()
+        self.work(task_id)
+        self.report(task_id)
+        for _ in range(4):
+            self.rest(task_id, 2)
+            self.work(task_id)
+        self.assertEqual((self.state(task_id), self.verified), (model.RUNNING, []))
+
+    def test_without_a_verify_command_the_main_approves(self):
+        task_id = self.add_task()
+        self.drive()
+        self.complete(task_id)
+        self.assertEqual(self.deliver(), [(task_id, model.APPROVAL)])
+        self.assertIsNotNone(self.tab(task_id))
+        self.store.approve(task_id)
+        self.drive()
+        self.assertIsNone(self.tab(task_id))
+
+    def test_rejected_work_goes_back_to_the_same_worker(self):
+        task_id = self.add_task()
+        self.drive()
+        self.complete(task_id)
+        self.store.reject(task_id, "見出しがない")
+        self.drive()
+        self.assertEqual(self.tab(task_id).received, ["見出しがない"])
+        self.complete(task_id)
+        self.assertEqual((self.state(task_id), self.rex.launches), (model.APPROVAL, 1))
+
+
+class Turns(EngineCase):
+    def start(self, **options):
+        task_id = self.add_task(verify="make test", **options)
+        self.drive()
+        return task_id
+
+    def test_a_short_turn_whose_work_was_never_seen(self):
+        task_id = self.start()
+        self.report(task_id)
+        self.drive(8)
+        self.assertEqual(self.state(task_id), model.DONE)
+
+    def test_a_short_turn_after_an_answer(self):
+        task_id = self.start()
+        self.work(task_id)
+        self.report(task_id, "ask", "どちら?")
+        self.rest(task_id)
+        self.store.answer(task_id, "左")
+        self.drive(10)
+        self.assertEqual(self.tab(task_id).received, ["左"])
+        self.assertEqual(self.state(task_id), model.RUNNING)
+        self.report(task_id)
+        self.drive(8)
+        self.assertEqual(self.state(task_id), model.DONE)
+
+    def test_no_sign_of_work_for_a_minute(self):
+        task_id = self.start()
+        self.drive(58)
+        self.assertEqual(self.state(task_id), model.RUNNING)
+        self.drive(3)
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.NOT_STARTED))
+        self.work(task_id)
+        self.assertEqual(self.state(task_id), model.RUNNING)
+        self.report(task_id)
+        self.rest(task_id)
+        self.assertEqual(self.state(task_id), model.DONE)
+
+    def test_ending_without_a_report_then_reporting_late(self):
+        task_id = self.start()
+        self.work(task_id)
+        self.rest(task_id)
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.NO_REPORT))
+        self.report(task_id)
+        self.drive(8)
+        self.assertEqual(self.state(task_id), model.DONE)
+
+    def test_a_vanished_worker_needs_attention(self):
+        task_id = self.start()
+        self.work(task_id)
+        self.tab(task_id).alive = False
+        self.drive()
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.EXITED))
+        self.assertEqual(self.notices(), [(task_id, model.EXITED)])
+
+    def test_a_report_made_before_vanishing_wins(self):
+        task_id = self.start()
+        self.work(task_id)
+        self.report(task_id)
+        self.rex.tabs.clear()
+        self.drive(3)
+        self.assertEqual(self.state(task_id), model.DONE)
+
+    def test_a_reported_failure_reaches_the_main_with_its_body(self):
+        task_id = self.start()
+        self.report(task_id, "fail", "DB がない")
+        self.drive()
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.FAILED))
+        self.assertEqual(self.store.undelivered_notices(self.run_id)[0]["body"], "DB がない")
+
+    def test_done_reported_but_the_turn_never_ends(self):
+        task_id = self.start()
+        self.work(task_id)
+        self.report(task_id)
+        self.drive(598)
+        self.assertEqual(self.state(task_id), model.RUNNING)
+        self.drive(60)
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.TURN_OPEN))
+        self.assertEqual(self.deliver(), [(task_id, model.TURN_OPEN)])
+        self.rest(task_id)
+        self.assertEqual(self.state(task_id), model.DONE)
+        self.assertEqual(self.notices(), [])
+
+
+class Blocked(EngineCase):
+    def test_blocked_then_resumed_is_announced_once_per_block(self):
+        task_id = self.add_task(verify="make test")
+        self.drive()
+        self.work(task_id)
+        self.tab(task_id).state, self.tab(task_id).message = model.BLOCKED, "rm を許可?"
+        self.drive(20)
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.BLOCKED))
+        self.assertIn("rm を許可?", self.store.undelivered_notices(self.run_id)[0]["body"])
+        self.assertEqual(self.deliver(), [(task_id, model.BLOCKED)])
+        self.work(task_id)
+        self.assertEqual((self.state(task_id), self.notices()), (model.RUNNING, []))
+        self.tab(task_id).state = model.BLOCKED
+        self.drive(2)
+        self.assertEqual(self.notices(), [(task_id, model.BLOCKED)])
+
+    def test_after_the_trust_prompt_the_start_deadline_begins_again(self):
+        task_id = self.add_task()
+        self.drive()
+        self.tab(task_id).state = model.BLOCKED
+        self.drive(300)
+        self.deliver()
+        self.rest(task_id, 30)
+        self.assertEqual((self.state(task_id), self.notices()), (model.RUNNING, []))
+        self.work(task_id)
+        self.assertEqual(self.state(task_id), model.RUNNING)
+
+    def test_other_tasks_go_on(self):
+        stuck = self.add_task("stuck", edits=False)
+        other = self.add_task("other", edits=False, verify="make test")
+        self.drive()
+        self.tab(stuck).state = model.BLOCKED
+        self.complete(other)
+        self.assertEqual(self.state(other), model.DONE)
+
+
+class Questions(EngineCase):
+    def ask(self):
+        task_id = self.add_task(verify="make test")
+        self.drive()
+        self.work(task_id)
+        self.report(task_id, "ask", "どちら?")
+        self.drive()
+        return task_id
+
+    def test_question_is_raised_at_once_but_the_answer_waits_for_the_turn(self):
+        task_id = self.ask()
+        self.assertEqual(self.state(task_id), model.ASKING)
+        self.assertEqual(self.notices(), [(task_id, model.ASK)])
+        self.store.answer(task_id, "左")
+        self.drive(10)
+        self.assertEqual(self.tab(task_id).received, [])
+        self.rest(task_id)
+        self.assertEqual(self.tab(task_id).received, ["左"])
+        self.drive(10)
+        self.assertEqual(self.tab(task_id).received, ["左"])
+
+    def test_terminal_escapes_are_removed_from_input(self):
+        task_id = self.ask()
+        self.rest(task_id)
+        self.store.answer(task_id, "\x1b[31m赤\x1b[0m\r\n次\x03\tx")
+        self.drive()
+        self.assertEqual(self.tab(task_id).received, ["赤\n次  x"])
+
+    def test_answered_by_the_user_in_the_tab(self):
+        task_id = self.ask()
+        self.rest(task_id)
+        self.work(task_id)
+        self.assertEqual(self.state(task_id), model.RUNNING)
+
+    def test_second_question_in_the_same_turn_is_raised_too(self):
+        task_id = self.ask()
+        self.report(task_id, "ask", "もう一つ")
+        self.drive(3)
+        self.assertEqual(self.state(task_id), model.ASKING)
+        self.assertEqual([row["body"] for row in self.store.undelivered_notices(self.run_id)], ["どちら?", "もう一つ"])
+
+    def test_report_from_before_an_answer_does_not_end_the_next_turn(self):
+        task_id = self.ask()
+        self.store.answer(task_id, "左")
+        self.report(task_id)
+        self.rest(task_id)
+        self.assertEqual(self.tab(task_id).received, ["左"])
+        self.drive(20)
+        self.assertEqual((self.state(task_id), self.verified), (model.RUNNING, []))
+
+    def test_worker_that_vanishes_while_asking(self):
+        task_id = self.ask()
+        self.rest(task_id)
+        self.rex.tabs.clear()
+        self.drive()
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.EXITED))
+
+
+class Verification(EngineCase):
+    def test_two_send_backs_then_attention(self):
+        task_id = self.add_task(verify="make test")
+        self.exit_codes = [1, 1, 1]
+        self.drive()
+        for sent in (1, 2):
+            self.complete(task_id)
+            self.assertEqual(self.state(task_id), model.RUNNING)
+            self.assertEqual(len(self.tab(task_id).received), sent)
+            self.assertIn("終了コード 1", self.tab(task_id).received[-1])
+            self.assertEqual(self.notices(), [])
+        self.complete(task_id)
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.VERIFY_FAILED))
+        self.assertEqual(self.notices(), [(task_id, model.VERIFY_FAILED)])
+        self.assertEqual((len(self.tab(task_id).received), len(self.verified)), (2, 3))
+
+    def test_reject_after_the_limit_allows_two_more_send_backs(self):
+        task_id = self.add_task(verify="make test")
+        self.exit_codes = [1] * 6
+        self.drive()
+        for _ in range(3):
+            self.complete(task_id)
+        self.store.reject(task_id, "方針を変える")
+        self.drive()
+        self.assertEqual(self.tab(task_id).received[-1], "方針を変える")
+        for _ in range(2):
+            self.complete(task_id)
+            self.assertEqual(self.state(task_id), model.RUNNING)
+        self.complete(task_id)
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.VERIFY_FAILED))
+
+    def test_a_runner_that_vanishes_is_started_again_a_limited_number_of_times(self):
+        task_id = self.add_task(verify="make test")
+        started = []
+
+        def vanish(home, verification_id):
+            started.append(verification_id)
+            self.store.claim_verification(verification_id, 1)
+
+        self.engine.spawn = vanish
+        self.drive()
+        self.complete(task_id)
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.VERIFY_LOST))
+        self.assertEqual(len(started), 3)
+
+    def test_a_vanished_runner_can_still_succeed_on_the_second_start(self):
+        task_id = self.add_task(verify="make test")
+        self.engine.spawn = lambda home, verification_id: self.store.claim_verification(verification_id, 1)
+        self.drive()
+        self.work(task_id)
+        self.report(task_id)
+        self.rest(task_id, 5)
+        self.assertEqual(self.state(task_id), model.VERIFYING)
+        self.engine.spawn = self.verify_now
+        self.drive(3)
+        self.assertEqual(self.state(task_id), model.DONE)
+
+    def test_a_running_verification_is_left_alone(self):
+        task_id = self.add_task(verify="make test")
+        self.engine.spawn = lambda home, verification_id: self.store.claim_verification(verification_id, 1)
+        self.engine.is_running = lambda home, verification_id: True
+        self.drive()
+        self.complete(task_id)
+        self.drive(1000)
+        self.assertEqual(self.state(task_id), model.VERIFYING)
+
+
+class Dependencies(EngineCase):
+    def test_other_folder_waits_for_integration(self):
+        part = self.add_task("part", workspace=str(self.root), edits=False, verify="make test")
+        follow = self.add_task("follow", after=[part])
+        self.drive()
+        self.complete(part)
+        self.drive(5)
+        self.assertEqual((self.state(part), self.state(follow)), (model.DONE, model.WAITING))
+        self.assertEqual(self.deliver(), [(part, model.INTEGRATE)])
+        self.assertEqual(self.engine.wait().kind, engine_module.STALLED)
+        self.store.integrate(part)
+        self.drive()
+        self.assertEqual(self.state(follow), model.RUNNING)
+
+    def test_fan_in_starts_after_the_last_dependency(self):
+        parts = [self.add_task(name, edits=False, verify="make test") for name in ("a", "b", "c")]
+        merge = self.add_task("merge", after=parts)
+        self.drive()
+        for part in parts:
+            self.assertEqual(self.state(merge), model.WAITING)
+            self.complete(part)
+        self.assertEqual(self.state(merge), model.RUNNING)
+
+    def test_editors_of_one_folder_run_one_at_a_time_across_runs(self):
+        mine = self.add_task("mine", verify="make test")
+        other_run = self.add_run()
+        theirs = self.add_task("theirs", run_id=other_run)
+        other_engine = self.start_engine(other_run)
+        self.drive()
+        self.drive(5, other_engine)
+        self.assertEqual((self.state(mine), self.state(theirs)), (model.RUNNING, model.WAITING))
+        self.complete(mine)
+        self.drive(1, other_engine)
+        self.assertEqual((self.state(mine), self.state(theirs)), (model.DONE, model.RUNNING))
+
+
+class LaunchRecovery(EngineCase):
+    def crash(self, moment):
+        task_id = self.add_task()
+        self.rex.crash_at = moment
+        with self.assertRaises(Crash):
+            self.engine.tick()
+        self.engine = self.start_engine()
+        return task_id
+
+    def test_crash_after_the_tab_opened_adopts_that_tab(self):
+        task_id = self.crash("after launch")
+        self.assertEqual(self.state(task_id), model.LAUNCHING)
+        self.drive(3)
+        self.assertEqual((self.state(task_id), self.rex.launches), (model.RUNNING, 1))
+        self.complete(task_id)
+        self.assertEqual(self.state(task_id), model.APPROVAL)
+
+    def test_crash_before_the_tab_opened_does_not_launch_again(self):
+        task_id = self.crash("before launch")
+        self.drive(10)
+        self.assertEqual(self.state(task_id), model.LAUNCHING)
+        self.drive(10)
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.LAUNCH_LOST))
+        self.assertEqual(self.rex.launches, 0)
+
+    def test_crash_before_the_claim_starts_normally(self):
+        task_id = self.crash("before sessions")
+        self.drive()
+        self.assertEqual((self.state(task_id), self.rex.launches), (model.RUNNING, 1))
+
+    def test_a_report_made_while_the_launch_was_unrecorded_is_kept(self):
+        task_id = self.crash("after launch")
+        self.report(task_id)
+        self.drive(8)
+        self.assertEqual(self.state(task_id), model.APPROVAL)
+
+    def test_a_launch_error_with_an_opened_tab_adopts_it(self):
+        task_id = self.add_task()
+        original = self.rex.launch
+
+        def time_out(**options):
+            original(**options)
+            raise RexError("timeout")
+
+        self.rex.launch = time_out
+        self.drive()
+        self.assertEqual((self.state(task_id), self.rex.launches), (model.RUNNING, 1))
+
+    def test_a_launch_error_without_a_tab_needs_attention(self):
+        task_id = self.add_task()
+        self.rex.fail_at["launch"] = RexNotFound("session not found")
+        self.drive(3)
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.LAUNCH_FAILED))
+        self.assertEqual(self.rex.launches, 0)
+
+    def test_a_missing_folder_or_style_stops_before_launching(self):
+        gone = self.add_task("gone", workspace=str(self.root / "gone"))
+        unstyled = self.add_task("unstyled", edits=False, style="missing")
+        self.drive(2)
+        for task_id in (gone, unstyled):
+            self.assertEqual(self.state(task_id), (model.ATTENTION, model.LAUNCH_FAILED))
+        self.assertEqual(self.rex.launches, 0)
+
+
+class SendRecovery(EngineCase):
+    def crash(self, moment):
+        task_id = self.add_task(verify="make test")
+        self.drive()
+        self.work(task_id)
+        self.report(task_id, "ask", "どちら?")
+        self.rest(task_id)
+        self.deliver()
+        self.store.answer(task_id, "左")
+        self.rex.crash_at = moment
+        with self.assertRaises(Crash):
+            self.engine.tick()
+        self.engine = self.start_engine()
+        return task_id
+
+    def test_crash_around_the_input_never_sends_twice(self):
+        for moment, received in (("before send", []), ("after send", ["左"])):
+            with self.subTest(moment):
+                task_id = self.crash(moment)
+                self.drive(5)
+                self.assertEqual(self.state(task_id), (model.ATTENTION, model.SEND_UNKNOWN))
+                self.assertEqual(self.tab(task_id).received, received)
+                self.assertEqual(self.deliver(), [(task_id, model.SEND_UNKNOWN)])
+                self.complete(task_id)
+                self.assertEqual(self.state(task_id), model.DONE)
+                self.assertEqual(self.notices(), [])
+
+    def test_crash_before_the_input_was_recorded_sends_it_once(self):
+        task_id = self.crash("before observe")
+        self.drive(5)
+        self.assertEqual(self.tab(task_id).received, ["左"])
+
+    def test_input_to_a_tab_that_just_closed(self):
+        task_id = self.add_task()
+        self.drive()
+        self.complete(task_id)
+        self.store.reject(task_id, "直す")
+        self.rex.fail_at["send"] = RexNotFound("gone")
+        self.drive()
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.EXITED))
+
+
+class RetryAndCancel(EngineCase):
+    def fail(self, **options):
+        task_id = self.add_task(**options)
+        self.drive()
+        self.report(task_id, "fail", "DB がない")
+        self.drive()
+        self.deliver()
+        return task_id
+
+    def test_retry_starts_a_new_worker_after_the_old_tab_is_closed(self):
+        task_id = self.fail()
+        old = self.tab(task_id)
+        close_worker(self.store, self.rex, self.store.task(task_id))
+        self.assertNotIn(old, self.rex.tabs.values())
+        self.store.retry(self.store.task(task_id), "DB を起動した")
+        self.drive()
+        self.assertEqual((self.state(task_id), self.store.task(task_id)["attempt"]), (model.RUNNING, 2))
+        self.assertIn("DB を起動した", self.tab(task_id).command[-1])
+
+    def test_a_tab_being_closed_on_purpose_is_not_reported_as_vanished(self):
+        task_id = self.add_task()
+        self.drive()
+        self.work(task_id)
+        close_worker(self.store, self.rex, self.store.task(task_id))
+        self.drive(5)
+        self.assertEqual((self.state(task_id), self.notices()), (model.RUNNING, []))
+        self.drive(30)
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.EXITED))
+
+    def test_a_tab_never_recorded_is_found_by_label_when_closing(self):
+        task_id = self.add_task()
+        self.rex.fail_at["launch"] = RexError("timeout")
+        self.drive()
+        self.rex.launch(session="", cwd="", label=f"rexh:{task_id}:1", title="", env={}, command=[])
+        close_worker(self.store, self.rex, self.store.task(task_id))
+        self.assertEqual(self.rex.tabs, {})
+
+
+class Wait(EngineCase):
+    def test_wakes_for_a_notice_once_then_goes_on(self):
+        asking = self.add_task("asking", edits=False)
+        self.add_task("busy", edits=False)
+        self.drive()
+        self.report(asking, "ask", "どちら?")
+        outcome = self.engine.wait()
+        self.assertEqual(outcome.kind, engine_module.NOTICES)
+        self.assertEqual([row["task_id"] for row in outcome.notices], [asking])
+        self.assertEqual(len(self.engine.wait().notices), 1)
+        self.deliver()
+        self.assertIsNone(self.engine.outcome())
+
+    def test_stalls_when_only_the_main_can_move_things(self):
+        task_id = self.add_task()
+        self.add_task("next", after=[task_id])
+        self.drive()
+        self.complete(task_id)
+        self.deliver()
+        self.assertEqual(self.engine.wait().kind, engine_module.STALLED)
+
+    def test_waits_for_another_run_unless_it_needs_its_main(self):
+        other_run = self.add_run()
+        holder = self.add_task("holder", run_id=other_run)
+        other_engine = self.start_engine(other_run)
+        self.drive(1, other_engine)
+        self.add_task("mine")
+        self.drive()
+        self.assertIsNone(self.engine.outcome())
+        self.report(holder, "ask", "どちら?")
+        self.drive(1, other_engine)
+        self.assertEqual(self.engine.outcome().kind, engine_module.STALLED)
+
+    def test_rex_outage_is_not_a_stopped_worker(self):
+        task_id = self.add_task(verify="make test")
+        self.drive()
+        self.work(task_id)
+        self.rex.down = True
+        self.drive(20)
+        self.rex.down = False
+        self.drive(1)
+        self.rex.down = True
+        self.drive(20)
+        self.assertEqual((self.state(task_id), self.engine.outcome()), (model.RUNNING, None))
+        self.assertEqual(self.engine.wait().kind, engine_module.REX_UNAVAILABLE)
+        self.assertEqual((self.state(task_id), self.notices()), (model.RUNNING, []))
+
+    def test_nothing_is_launched_while_rex_is_down(self):
+        task_id = self.add_task()
+        self.rex.down = True
+        self.assertEqual(self.engine.wait().kind, engine_module.REX_UNAVAILABLE)
+        self.assertEqual((self.state(task_id), self.store.task(task_id)["attempt"]), (model.WAITING, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,9 +2,10 @@ import stat
 import threading
 import unittest
 
+from support import StoreCase
+
 from rexhlib import model
 from rexhlib.store import Conflict, NotFound, Stale, Store
-from support import StoreCase
 
 
 class Claims(StoreCase):
@@ -210,7 +211,7 @@ class Dependencies(StoreCase):
             self.store.check_retry(second)
         self.store.cancel(self.store.task(second))
         self.assertEqual(self.state(third), (model.ATTENTION, model.DEPENDENCY_CANCELLED))
-        self.assertEqual(self.notices(), [(second, None), (third, model.DEPENDENCY_CANCELLED)])
+        self.assertEqual(self.notices(), [(second, model.DEPENDENCY_CANCELLED), (third, model.DEPENDENCY_CANCELLED)])
 
 
 class Commands(StoreCase):

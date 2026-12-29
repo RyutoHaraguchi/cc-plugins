@@ -1,0 +1,204 @@
+import fcntl
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from support import SCRIPTS, StoreCase
+
+from rexhlib import verify
+from rexhlib.store import Store
+
+LIMIT = 15
+
+
+def eventually(check):
+    limit = time.monotonic() + LIMIT
+    while time.monotonic() < limit:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.02)
+    raise AssertionError("時間内に条件が成り立たなかった")
+
+
+def is_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+class VerifyCase(StoreCase):
+    def setUp(self):
+        super().setUp()
+        self.store.now = time.time
+        for name, value in (("POLL_SECONDS", 0.02), ("TERMINATE_SECONDS", 0.3)):
+            patch = mock.patch.object(verify, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def request(self, command, **options):
+        task_id = self.add_task(verify=command, edits=False, **options)
+        self.store.record_launch(self.store.claim_launch(self.store.task(task_id), None), "block:1")
+        self.store.report(task_id, 1, "done", "x")
+        self.store.finish_turn(self.store.task(task_id))
+        return self.store.current_verification(self.store.task(task_id))["id"]
+
+    def run_here(self, verification_id):
+        verify.Runner(self.store, verification_id).run()
+        return self.store.verification(verification_id)
+
+    def run_aside(self, verification_id):
+        def work():
+            store = Store(self.store.home)
+            verify.Runner(store, verification_id).run()
+            store.close()
+
+        thread = threading.Thread(target=work)
+        thread.start()
+        self.addCleanup(thread.join)
+        return thread
+
+    def pid_from(self, name):
+        path = Path(self.repo) / name
+        return int(eventually(lambda: path.exists() and path.read_text().strip()))
+
+
+class Results(VerifyCase):
+    def test_records_exit_code_and_output_from_the_task_folder(self):
+        result = self.run_here(self.request("pwd; echo だめ >&2; exit 3"))
+        self.assertEqual((result["exit_code"], result["timed_out"]), (3, 0))
+        self.assertEqual(Path(result["log_path"]).read_text().split(), [self.repo, "だめ"])
+
+    def test_success(self):
+        self.assertEqual(self.run_here(self.request("true"))["exit_code"], 0)
+
+    def test_a_missing_folder_is_a_failure(self):
+        verification_id = self.request("true", workspace=str(self.root / "gone"))
+        self.assertEqual(self.run_here(verification_id)["exit_code"], 127)
+
+    def test_only_one_runner_takes_a_verification(self):
+        verification_id = self.request("echo x >> count")
+        for thread in [self.run_aside(verification_id) for _ in range(4)]:
+            thread.join()
+        self.assertEqual((Path(self.repo) / "count").read_text(), "x\n")
+
+    def test_leftover_background_processes_are_stopped(self):
+        self.run_here(self.request("sleep 100 & echo $! > pid"))
+        pid = self.pid_from("pid")
+        eventually(lambda: not is_alive(pid))
+
+
+class Timeouts(VerifyCase):
+    def test_timeout_stops_grandchildren(self):
+        command = "sh -c 'trap \"\" TERM; echo $$ > stubborn; while :; do sleep 0.05; done' & sleep 100"
+        result = self.run_here(self.request(command, verify_timeout=0.4))
+        self.assertEqual((result["exit_code"], result["timed_out"]), (None, 1))
+        self.assertFalse(is_alive(self.pid_from("stubborn")))
+
+    def test_timeout_stops_a_grandchild_in_its_own_session(self):
+        script = "import os,time; os.setsid(); open('own','w').write(str(os.getpid())); time.sleep(100)"
+        command = f"{sys.executable} -c \"import subprocess,sys; subprocess.run([sys.executable,'-c',\\\"{script}\\\"])\""
+        self.run_here(self.request(command, verify_timeout=1.5))
+        pid = self.pid_from("own")
+        eventually(lambda: not is_alive(pid))
+
+    def test_waiting_for_the_machine_does_not_count(self):
+        verification_id = self.request("true", verify_timeout=0.2)
+        with open(self.store.home / "locks" / "verify.lock", "a") as busy:
+            fcntl.flock(busy, fcntl.LOCK_EX)
+            thread = self.run_aside(verification_id)
+            time.sleep(0.6)
+            self.assertIsNone(self.store.verification(verification_id)["started_at"])
+        thread.join()
+        self.assertEqual(self.store.verification(verification_id)["exit_code"], 0)
+
+
+class OneAtATime(VerifyCase):
+    def test_verifications_of_different_runs_do_not_overlap(self):
+        command = "echo start >> order; sleep 0.1; echo end >> order"
+        requests = [self.request(command, run_id=self.add_run()) for _ in range(4)]
+        for thread in [self.run_aside(verification_id) for verification_id in requests]:
+            thread.join()
+        self.assertEqual((Path(self.repo) / "order").read_text().split(), ["start", "end"] * 4)
+
+
+class Interruptions(VerifyCase):
+    def test_cancel_stops_the_command(self):
+        verification_id = self.request("echo $$ > pid; exec sleep 100")
+        thread = self.run_aside(verification_id)
+        pid = self.pid_from("pid")
+        self.store.cancel(self.store.task(self.store.verification(verification_id)["task_id"]))
+        thread.join(LIMIT)
+        self.assertFalse(is_alive(pid))
+        self.assertIsNotNone(self.store.verification(verification_id)["finished_at"])
+
+    def test_a_cancelled_task_keeps_the_folder_until_its_command_stopped(self):
+        task_id = self.add_task("editor", verify="true")
+        following = self.add_task("following")
+        self.store.record_launch(self.store.claim_launch(self.store.task(task_id), None), "block:1")
+        self.store.report(task_id, 1, "done", "x")
+        self.store.finish_turn(self.store.task(task_id))
+        verification_id = self.store.current_verification(self.store.task(task_id))["id"]
+        self.store.claim_verification(verification_id, 1)
+        self.store.cancel(self.store.task(task_id))
+        self.assertTrue(self.store.folder_holders(self.store.task(following)))
+        self.store.finish_verification(verification_id, None)
+        self.assertFalse(self.store.folder_holders(self.store.task(following)))
+
+
+class Detached(VerifyCase):
+    def test_goes_on_after_the_process_that_started_it_is_killed(self):
+        verification_id = self.request("sleep 0.5; echo $PPID > parent; exit 4")
+        starter = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys,time; from pathlib import Path; sys.path.insert(0, sys.argv[1]);"
+                "from rexhlib import verify; verify.spawn(Path(sys.argv[2]), int(sys.argv[3]));"
+                "print('started', flush=True); time.sleep(100)",
+                str(SCRIPTS),
+                str(self.store.home),
+                str(verification_id),
+            ],
+            stdout=subprocess.PIPE,
+            start_new_session=True,
+        )
+        starter.stdout.readline()
+        eventually(lambda: self.store.verification(verification_id)["pid"])
+        self.assertTrue(verify.is_running(self.store.home, verification_id))
+        os.killpg(starter.pid, signal.SIGKILL)
+        starter.wait()
+        starter.stdout.close()
+        result = eventually(lambda: (row := self.store.verification(verification_id))["finished_at"] and row)
+        self.assertEqual(result["exit_code"], 4)
+        eventually(lambda: not verify.is_running(self.store.home, verification_id))
+
+    def test_a_killed_runner_is_noticed_and_its_command_is_stopped_before_the_next(self):
+        lost = self.request("echo $$ > lost; exec sleep 100")
+        verify.spawn(self.store.home, lost)
+        command_pid = self.pid_from("lost")
+        eventually(lambda: self.store.verification(lost)["command"])
+        os.kill(self.store.verification(lost)["pid"], signal.SIGKILL)
+        eventually(lambda: not verify.is_running(self.store.home, lost))
+        self.assertTrue(is_alive(command_pid))
+        self.run_here(self.request("true"))
+        eventually(lambda: not is_alive(command_pid))
+
+    def test_an_unrelated_process_with_a_recycled_pid_is_not_stopped(self):
+        bystander = subprocess.Popen(["sleep", "100"], start_new_session=True)
+        self.addCleanup(bystander.wait)
+        self.addCleanup(bystander.kill)
+        verify.stop_command(f"{bystander.pid} Thu Jan  1 00:00:00 1970")
+        self.assertIsNone(bystander.poll())
+
+
+if __name__ == "__main__":
+    unittest.main()

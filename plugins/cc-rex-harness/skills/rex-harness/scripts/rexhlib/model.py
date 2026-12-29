@@ -26,6 +26,7 @@ TRANSITIONS = {
 }
 FINAL = frozenset({DONE, CANCELLED})
 PROGRESSING = frozenset({LAUNCHING, RUNNING, VERIFYING})
+NEEDS_MAIN = frozenset({ASKING, APPROVAL, ATTENTION})
 
 STATE_LABELS = {
     WAITING: "待機",
@@ -61,6 +62,7 @@ GONE = "gone"
 
 ASK = "ask"
 FAIL = "fail"
+INTEGRATE = "integrate"
 
 REASON_LABELS = {
     BLOCKED: "worker が確認待ちで止まっている",
@@ -76,6 +78,7 @@ REASON_LABELS = {
     LAUNCH_FAILED: "worker を起動できない",
     DEPENDENCY_CANCELLED: "依存先のタスクが取り消された",
 }
+NOTICE_LABELS = {ASK: "質問", APPROVAL: "承認待ち", INTEGRATE: "統合待ち", **REASON_LABELS}
 
 RESUMES_ON = {
     BLOCKED: {WORKING, QUIET},
@@ -87,6 +90,7 @@ RESUMES_ON = {
 
 QUIET_SECONDS = 3.0
 START_SECONDS = 60.0
+PREPARE_SECONDS = 1800.0
 DONE_REPORT_SECONDS = 600.0
 MAX_SEND_BACKS = 2
 

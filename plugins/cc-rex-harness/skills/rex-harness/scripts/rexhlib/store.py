@@ -91,6 +91,7 @@ CREATE TABLE verifications (
   task_id TEXT NOT NULL REFERENCES tasks(id),
   attempt INTEGER NOT NULL,
   starts INTEGER NOT NULL DEFAULT 0,
+  spawned_at REAL,
   pid INTEGER,
   command TEXT,
   created_at REAL NOT NULL,
@@ -344,7 +345,7 @@ class Store:
 
     def _raise_attention(self, task: Mapping[str, Any], reason: str, detail: str) -> None:
         self._move(task["id"], model.ATTENTION, reason, detail)
-        self._notify(task, model.ATTENTION, detail)
+        self._notify(task, reason, detail)
 
     def _handle_reports(self, task: Mapping[str, Any]) -> None:
         self._db.execute(
@@ -357,10 +358,10 @@ class Store:
             "UPDATE attempts SET turn = ? WHERE task_id = ? AND n = ?", (turn, task["id"], task["attempt"])
         )
 
-    def _start_turn(self, task: Mapping[str, Any], deadline: Optional[float]) -> None:
+    def _start_turn(self, task: Mapping[str, Any]) -> None:
         self._db.execute(
             "UPDATE attempts SET turn = 'starting', turn_deadline = ? WHERE task_id = ? AND n = ?",
-            (deadline, task["id"], task["attempt"]),
+            (self.now() + model.START_SECONDS, task["id"], task["attempt"]),
         )
 
     def _queue_input(self, task: Mapping[str, Any], body: str) -> None:
@@ -413,7 +414,7 @@ class Store:
             task = self._expect(seen)
             self._move(task["id"], model.RUNNING)
             now = self.now()
-            deadline = None if task["prepare"] else now + model.START_SECONDS
+            deadline = now + (model.PREPARE_SECONDS if task["prepare"] else model.START_SECONDS)
             self._db.execute(
                 "UPDATE attempts SET block_id = ?, launched_at = ?, turn_deadline = coalesce(turn_deadline, ?)"
                 " WHERE task_id = ? AND n = ?",
@@ -463,7 +464,7 @@ class Store:
             task = self._expect(seen)
             self._move(task["id"], model.RUNNING)
             if turn == model.STARTING:
-                self._start_turn(task, self.now() + model.START_SECONDS)
+                self._start_turn(task)
             else:
                 self._set_turn(task, turn)
 
@@ -506,7 +507,7 @@ class Store:
                 (task["id"], task["attempt"]),
             )
             self._handle_reports(task)
-            self._start_turn(task, self.now() + model.START_SECONDS)
+            self._start_turn(task)
             return "\n\n".join(row["body"] for row in queued)
 
     def _settle_send(self, task: Mapping[str, Any], state: str) -> None:
@@ -614,9 +615,9 @@ class Store:
                 "UPDATE attempts SET closed_at = ? WHERE task_id = ? AND n = ?", (self.now(), task_id, attempt)
             )
 
-    def attempts_to_close(self, run_id: str) -> list[sqlite3.Row]:
+    def finished_with_open_tab(self, run_id: str) -> list[sqlite3.Row]:
         return self._all(
-            "SELECT attempts.* FROM attempts JOIN tasks ON tasks.id = attempts.task_id AND tasks.attempt = attempts.n"
+            "SELECT tasks.* FROM tasks JOIN attempts ON attempts.task_id = tasks.id AND attempts.n = tasks.attempt"
             " WHERE tasks.run_id = ? AND tasks.state IN ('done', 'cancelled') AND attempts.closed_at IS NULL",
             run_id,
         )
@@ -658,7 +659,7 @@ class Store:
                     continue
                 names = "、".join(f"{row['id']}（{row['name']}）" for row in pending)
                 source = f"branch {task['branch']}（{task['workspace']}）" if task["branch"] else task["workspace"]
-                self._notify(task, "integrate", f"{source} の変更を、後続の作業場所へ取り込む。後続: {names}")
+                self._notify(task, model.INTEGRATE, f"{source} の変更を、後続の作業場所へ取り込む。後続: {names}")
                 for row in pending:
                     self._db.execute(
                         "UPDATE deps SET announced_at = ? WHERE task_id = ? AND depends_on = ?",
@@ -667,7 +668,7 @@ class Store:
 
     def undelivered_notices(self, run_id: str) -> list[sqlite3.Row]:
         return self._all(
-            "SELECT notices.*, tasks.name AS task_name, tasks.state AS task_state, tasks.reason AS task_reason"
+            "SELECT notices.*, tasks.name AS task_name, tasks.state AS task_state"
             " FROM notices JOIN tasks ON tasks.id = notices.task_id"
             " WHERE notices.run_id = ? AND notices.delivered_at IS NULL ORDER BY notices.id",
             run_id,
@@ -709,23 +710,23 @@ class Store:
             if not self.verification_wanted(verification_id):
                 return False
             claimed = self._db.execute(
-                "UPDATE verifications SET pid = ?, starts = starts + 1"
-                " WHERE id = ? AND pid IS NULL AND finished_at IS NULL",
+                "UPDATE verifications SET pid = ? WHERE id = ? AND pid IS NULL AND finished_at IS NULL",
                 (pid, verification_id),
             )
             return claimed.rowcount == 1
 
-    def release_verification(self, verification_id: int, pid: int) -> None:
+    def restart_verification(self, verification_id: int, lost_pid: Optional[int]) -> None:
         with self._write():
             self._db.execute(
-                "UPDATE verifications SET pid = NULL, started_at = NULL WHERE id = ? AND pid = ? AND finished_at IS NULL",
-                (verification_id, pid),
+                "UPDATE verifications SET pid = NULL, started_at = NULL, starts = starts + 1, spawned_at = ?"
+                " WHERE id = ? AND pid IS ? AND finished_at IS NULL",
+                (self.now(), verification_id, lost_pid),
             )
 
     def start_verification(self, verification_id: int, command: Optional[str]) -> None:
         with self._write():
             self._db.execute(
-                "UPDATE verifications SET started_at = coalesce(started_at, ?), command = ? WHERE id = ?",
+                "UPDATE verifications SET started_at = ?, command = ? WHERE id = ?",
                 (self.now(), command, verification_id),
             )
 
