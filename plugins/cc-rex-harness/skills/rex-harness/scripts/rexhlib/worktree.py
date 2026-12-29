@@ -148,8 +148,9 @@ def _clear_moved(cwd: str, moved: str, discard_ignored: bool, lock: int) -> None
 
 def _delete_moved(cwd: str, moved: str, discard_ignored: bool, lock: int) -> None:
     if os.listdir(moved):
-        if canonical(_git(moved, "rev-parse", "--show-toplevel")) != canonical(moved):
-            raise WorktreeError("git の worktree として読めません")
+        top = canonical(_git(moved, "rev-parse", "--show-toplevel"))
+        if top != canonical(moved) or _common_dir(moved) != _common_dir(cwd):
+            raise WorktreeError("このリポジトリの worktree として読めません")
         _check_disposable(cwd, moved, discard_ignored, expected=("! ", "# ", "1 .D "))
         _git(cwd, *_detach_command(moved), held=[lock])
         _git(moved, "clean", "-ffdqX", held=[lock])

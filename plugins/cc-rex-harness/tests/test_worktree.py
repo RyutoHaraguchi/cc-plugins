@@ -521,6 +521,14 @@ class InterruptedRemoval(WorktreeCase):
             self.assertGreater(number, 5)
             self.assertFalse(killed)
 
+    def test_a_separate_clone_with_the_same_name_is_kept(self):
+        self.use_worktree()
+        git(self.repo, "clone", "-q", self.repo, str(self.moved))
+        self.assertEqual(self.remove("--discard-ignored"), 3)
+        self.assertIn(str(self.moved), self.err)
+        self.assertTrue((self.moved / "sub" / "inner").exists())
+        self.assertTrue(self.path.exists())
+
     def test_the_folder_being_removed_cannot_be_registered(self):
         self.leave_moved()
         base = ["task", "add", "--run", self.run_id, "--name", "n", "--spec", "s", "--agent", "claude"]
