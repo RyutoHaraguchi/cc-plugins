@@ -431,7 +431,7 @@ def _worktree_remove(ctx: Context, args: argparse.Namespace) -> None:
 
 def _report(args: argparse.Namespace) -> int:
     try:
-        inbox.write(default_home(), args.task, args.attempt, args.kind, _text(args))
+        inbox.write(args.home or default_home(), args.task, args.attempt, args.kind, _text(args))
     except (UsageError, inbox.InvalidTask, inbox.TooLong) as error:
         return _fail(error, EXIT_USAGE)
     except inbox.Closed as error:
@@ -547,6 +547,7 @@ def _parser() -> argparse.ArgumentParser:
         report.set_defaults(kind=kind)
         report.add_argument("--task", required=True)
         report.add_argument("--attempt", type=int, required=True, metavar="N")
+        report.add_argument("--home", type=Path, metavar="DIR", help="台帳のフォルダ（省略時は REXH_HOME）")
         add_text(report)
     return parser
 

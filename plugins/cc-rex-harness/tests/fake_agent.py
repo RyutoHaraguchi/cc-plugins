@@ -22,7 +22,8 @@ def status(state, message=""):
 def report(kind, body):
     line = next(line for line in PROMPT.splitlines() if f"rexh {kind} " in line)
     command = shlex.split(line.split("`")[1])
-    subprocess.run([*command[:-1], "--file", "-"], input=body.encode(), check=True)
+    environment = {name: os.environ[name] for name in ("HOME", "PATH")}
+    subprocess.run([*command[:-1], "--file", "-"], input=body.encode(), check=True, env=environment)
 
 
 def read_input(path):

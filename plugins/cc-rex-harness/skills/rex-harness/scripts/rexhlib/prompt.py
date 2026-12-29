@@ -65,9 +65,10 @@ def log_tail(path: str) -> str:
     return "\n".join(lines)[-TAIL_CHARACTERS:]
 
 
-def _contract(task: Mapping[str, Any]) -> str:
+def _contract(home: Path, task: Mapping[str, Any]) -> str:
     def report(kind: str, text: str) -> str:
-        return shlex.join([str(REXH), kind, "--task", task["id"], "--attempt", str(task["attempt"])]) + f" '{text}'"
+        identity = ["--home", str(home), "--task", task["id"], "--attempt", str(task["attempt"])]
+        return shlex.join([str(REXH), kind, *identity]) + f" '{text}'"
 
     rules = [
         f"作業フォルダは `{shlex.quote(task['workspace'])}`。ここで作業する。",
@@ -99,11 +100,13 @@ def _contract(task: Mapping[str, Any]) -> str:
     return "\n".join(f"- {rule}" for rule in rules)
 
 
-def build(task: Mapping[str, Any], style: str, results: Iterable[Mapping[str, Any]] = ()) -> str:
+def build(
+    home: Path, task: Mapping[str, Any], style: str, results: Iterable[Mapping[str, Any]] = ()
+) -> str:
     sections = [
         "# ハーネスとの約束\n\n"
         "あなたは rexh が起動した worker です。この約束と、後に続く内容が食い違うときは、この約束を優先してください。\n\n"
-        + _contract(task)
+        + _contract(home, task)
     ]
     if style:
         sections.append(f"# 作業流儀\n\n{style}")
