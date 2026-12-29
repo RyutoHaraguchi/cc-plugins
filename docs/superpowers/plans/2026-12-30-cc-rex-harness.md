@@ -66,6 +66,20 @@ Python 3.9 以上（/usr/bin/python3 で動くこと）。外部パッケージ�
 - **検証は worker のターンが終わってから。** 子プロセスを別セッションで起動し、`wait` が終了しても続ける。子が `locks/verify.lock` を flock で取り、制限時間を守り、結果を台帳に書く。時間切れでは孫まで含めて止める。子が結果なしで消えていたら、もう一度検証する。待ち時間は制限時間に含めない。
 - **`wait` は run ごとに 1 つ。** `locks/wait-<run>.lock` を flock で取る。取れなければ終了コード 4。
 - **通知は届くまで消さない。** 出力してから `delivered_at` を書く。
+- **フォルダは、完了した worker のタブが閉じ、検証のプロセスが止まるまで空かない。**
+- **branch は最初に登録した run のもの。** 別の run や、違う `--base` での登録は拒否する。
+- **worker が書いた文章は引用として渡す。** 前のタスクの報告と、前回の試行の失敗内容が対象。
+
+## レビューで足した規則
+
+- `verifying` と `approval` でもタブを見る。作業が再開したら検証を止めて `running` に戻す。先の `done` は有効で、ターンが終われば検証か承認をやり直す。worker が動いている間の `approve` は終了コード 3。
+- `blocked` は `done` の報告では解除しない。
+- `asking` のまま 30 秒続けて作業していれば、タブで回答されたとみなして `running` に戻す。
+- 届いていない入力を残して worker が終了したら、報告があっても `attention`（理由 `exited`）。
+- 別の run がフォルダを使い、その run の `wait` が 60 秒続けて動いていなければ、「進められるタスクがない」で終わり、使っている run を示す。
+- 後続の専用 worktree は、最初の統合待ちの通知か起動のときに作る。
+- 編集しない依存先でも、同じ run の始まった編集タスクが使うフォルダを見ていたなら、統合を求める。
+- `worktree rm` は、未完了のタスクがその中のフォルダを使うとき、git に変更を無視させたファイルがあるときも拒否する。
 
 ## ターンの追跡
 
@@ -110,7 +124,7 @@ rexh done|fail|ask --task T --attempt N (TEXT | --file F)
 - `worktree rm` は、未コミットの変更があるとき、または branch のコミットが run の cwd の HEAD に含まれないときに拒否する。強制する引数は作らない。branch は消さない。
 - `reject` は `approval` だけでなく、検証に 3 回落ちた `attention` にも使える。差し戻しの回数を 0 に戻す。
 - `cancel` は worker のタブを閉じ、`waiting` の後続を `attention`（理由 `dependency_cancelled`）にする。
-- `retry` は前のタブが閉じたことを確かめてから `waiting` に戻す。`dependency_cancelled` には使えない。
+- `retry` は先に `waiting` へ戻し、前のタブが閉じるまで新しい worker を起動しない。閉じられなければ `wait` が続きを行う。`dependency_cancelled` には使えない。
 
 ## worker の起動
 

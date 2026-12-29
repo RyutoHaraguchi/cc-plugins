@@ -21,7 +21,7 @@ rex、claude、git、Python 3.9 以上。codex の worker を使うなら codex 
 
 手順は [SKILL.md](./skills/rex-harness/SKILL.md)、コマンドは `skills/rex-harness/scripts/rexh --help` を参照。
 
-`rexh status` を自分で実行すれば、いつでも進み具合を見られる。worker のタブに直接入力してもよい。
+`rexh status` を自分で実行すれば、いつでも進み具合を見られる。worker のタブに直接入力してもよい。報告の後に入力して作業が再開したときは、終わってからもう一度、検証か承認をする。
 
 ## 作業流儀
 
