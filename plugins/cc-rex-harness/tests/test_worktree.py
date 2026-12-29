@@ -1,3 +1,5 @@
+import contextlib
+import itertools
 import os
 import shutil
 import signal
@@ -316,31 +318,6 @@ class Removal(WorktreeCase):
         self.drive()
         self.assertEqual((removed, self.state(following), self.path.exists()), ([3], model.RUNNING, True))
 
-    def die_while_deleting(self):
-        def delete_a_part(path, *args, **options):
-            os.unlink(Path(path) / "first")
-            raise Crash
-
-        self.finish(self.task_id)
-        with mock.patch.object(shutil, "rmtree", delete_a_part), self.assertRaises(Crash):
-            self.remove()
-        self.assertFalse(self.path.exists())
-
-    def test_a_removal_that_died_halfway_does_not_spoil_the_next_worker(self):
-        self.die_while_deleting()
-        following = self.add("--worktree", "feat/x")
-        self.drive()
-        self.assertEqual(self.state(following), model.RUNNING)
-        self.assertEqual(git(self.path, "status", "--porcelain"), "")
-        self.assertEqual(os.listdir(self.path.parent), ["x"])
-
-    def test_a_removal_that_died_halfway_is_finished_by_the_next_one(self):
-        self.die_while_deleting()
-        self.assertEqual(self.remove(), 0)
-        self.assertFalse((self.root / "repo.rexh").exists())
-        self.assertNotIn("repo.rexh", git(self.repo, "worktree", "list"))
-        self.assertEqual(self.remove(), 3)
-
     def test_nothing_is_registered_while_git_outlives_a_killed_removal(self):
         self.finish(self.task_id)
         tools = self.root / "tools"
@@ -467,6 +444,151 @@ class Removal(WorktreeCase):
         self.finish(self.task_id)
         self.assertEqual(self.remove(), 0)
         self.assertEqual((self.path.exists(), neighbour.exists()), (False, True))
+
+
+class InterruptedRemoval(WorktreeCase):
+    def setUp(self):
+        super().setUp()
+        commit(self.repo, ".gitignore", "*.local\n")
+        (Path(self.repo) / "sub").mkdir()
+        commit(self.repo, "sub/inner")
+        self.path, self.moved = self.place("feat/x"), self.place("feat/.removed-x")
+
+    def use_worktree(self):
+        self.task_id = self.add("--worktree", "feat/x")
+        self.drive()
+        self.assertEqual(self.state(self.task_id), model.RUNNING)
+        self.assertEqual(git(self.path, "status", "--porcelain", "--ignored"), "")
+        self.assertEqual((self.path / "sub" / "inner").read_text(), "x")
+        self.finish(self.task_id)
+
+    def remove(self, *options):
+        return self.rexh("worktree", "rm", self.task_id, *options)[0]
+
+    @contextlib.contextmanager
+    def killed_before(self, number):
+        changes = itertools.count()
+
+        def dying(original, is_change=lambda *args: True):
+            def call(*args, **options):
+                if is_change(*args) and next(changes) == number:
+                    raise Crash
+                return original(*args, **options)
+
+            return call
+
+        def changes_something(command, *_):
+            return bool({"move", "remove", "update-ref", "clean"} & set(command))
+
+        with mock.patch.object(os, "unlink", dying(os.unlink)), mock.patch.object(os, "rmdir", dying(os.rmdir)):
+            with mock.patch.object(subprocess, "run", dying(subprocess.run, changes_something)):
+                yield
+
+    def leave_moved(self):
+        self.use_worktree()
+        with self.killed_before(1), self.assertRaises(Crash):
+            self.remove()
+        self.assertEqual((self.path.exists(), self.moved.exists()), (False, True))
+
+    def registered(self):
+        return [line for line in git(self.repo, "worktree", "list", "--porcelain").splitlines() if "repo.rexh" in line]
+
+    def remove_killed_before(self, number):
+        try:
+            with self.killed_before(number):
+                self.assertEqual(self.remove("--discard-ignored"), 0, self.err)
+            return False
+        except Crash:
+            return True
+
+    def test_a_removal_killed_anywhere_is_finished_later_and_never_spoils_the_next_worker(self):
+        for next_worker_first in (True, False):
+            for number in range(20):
+                self.use_worktree()
+                (self.path / "env.local").write_text("x")
+                killed = self.remove_killed_before(number)
+                with self.subTest(next_worker_first=next_worker_first, killed_before=number):
+                    if killed and next_worker_first and not self.path.exists():
+                        self.use_worktree()
+                    if self.path.exists() or self.registered():
+                        self.assertEqual(self.remove("--discard-ignored"), 0, self.err)
+                    self.assertEqual((self.path.exists(), self.moved.exists(), self.registered()), (False, False, []))
+                if not killed:
+                    break
+            self.assertGreater(number, 5)
+            self.assertFalse(killed)
+
+    def test_the_folder_being_removed_cannot_be_registered(self):
+        self.leave_moved()
+        base = ["task", "add", "--run", self.run_id, "--name", "n", "--spec", "s", "--agent", "claude"]
+        for folder in (self.moved, self.moved / "sub"):
+            for access in ([], ["--read-only"]):
+                with self.subTest(folder=folder.name, access=access):
+                    self.assertEqual(self.rexh(*base, *access, "--workspace", str(folder))[0], 3)
+                    self.assertIn("worktree rm", self.err)
+        self.assertEqual(self.remove(), 0)
+
+    def test_refused_while_an_unfinished_task_uses_the_moved_folder(self):
+        self.leave_moved()
+        for folder in (self.moved, self.moved / "sub"):
+            with self.subTest(folder.name):
+                user = self.add_task("user", workspace=str(folder))
+                self.assertEqual(self.remove("--discard-ignored"), 3)
+                self.assertIn(user, self.err)
+                self.assertTrue((self.moved / "sub" / "inner").exists())
+                self.ok("cancel", user)
+        self.assertEqual(self.remove(), 0)
+
+    def test_work_done_in_the_moved_folder_is_kept(self):
+        def write(name):
+            return lambda: (self.moved / name).write_text("下書き")
+
+        def stage():
+            write("first")()
+            git(self.moved, "add", "first")
+
+        def hide():
+            git(self.moved, "update-index", "--skip-worktree", "first")
+            write("first")()
+
+        works = {
+            "new file": write("draft"),
+            "edited file": write("first"),
+            "staged edit": stage,
+            "hidden edit": hide,
+            "commit": lambda: commit(self.moved, "draft", "下書き"),
+            "ignored file": write("env.local"),
+        }
+        for (name, work), half_deleted in itertools.product(works.items(), (False, True)):
+            with self.subTest(name, half_deleted=half_deleted):
+                self.leave_moved()
+                if half_deleted:
+                    (self.moved / "sub" / "inner").unlink()
+                    (self.moved / ".gitignore").unlink()
+                work()
+                before = sorted(self.moved.rglob("*"))
+                self.assertEqual(self.remove(), 3)
+                self.assertIn(str(self.moved), self.err)
+                self.assertEqual(sorted(self.moved.rglob("*")), before)
+                self.assertIn("下書き", [path.read_text() for path in before if path.is_file()])
+                git(self.repo, "worktree", "remove", "--force", str(self.moved))
+                git(self.repo, "branch", "-D", "feat/x")
+
+    def test_a_folder_that_git_cannot_judge_is_kept(self):
+        self.leave_moved()
+        (self.moved / ".git").unlink()
+        self.assertEqual(self.remove("--discard-ignored"), 3)
+        self.assertIn(str(self.moved), self.err)
+        self.assertTrue((self.moved / "sub" / "inner").exists())
+
+    def test_only_the_registration_is_left(self):
+        for prepare, folder in ((self.use_worktree, self.path), (self.leave_moved, self.moved)):
+            with self.subTest(folder.name):
+                prepare()
+                shutil.rmtree(folder)
+                self.assertEqual(self.remove(), 0)
+                self.assertEqual(self.registered(), [])
+                self.assertEqual(self.remove(), 3)
 
 
 if __name__ == "__main__":

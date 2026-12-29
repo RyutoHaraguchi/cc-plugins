@@ -181,6 +181,8 @@ def _task_add(ctx: Context, args: argparse.Namespace) -> None:
             workspace = _worktree_path(ctx, run, args)
         else:
             workspace = _folder(args.workspace) if args.workspace else run["cwd"]
+        if worktree.is_being_removed(workspace):
+            raise Conflict(f"{workspace} は worktree rm が消しかけたフォルダです。もう一度 rexh worktree rm を実行すると片付きます")
         task_id = ctx.store.add_task(
             run["id"],
             name=args.name,
@@ -473,7 +475,7 @@ def _worktree_remove(ctx: Context, args: argparse.Namespace) -> None:
     if not task["branch"]:
         raise UsageError(f"task {task['id']} に専用の worktree はありません")
     with _worktree_lock(ctx, fcntl.LOCK_EX) as lock:
-        users = ctx.store.folder_users(task["workspace"])
+        users = ctx.store.folder_users(task["workspace"], worktree.removal_place(task["workspace"]))
         if users:
             names = "、".join(f"{row['id']}（{row['name']}、{model.STATE_LABELS[row['state']]}）" for row in users)
             raise Conflict(f"worktree を使うタスクが残っています: {names}。完了か取り消しのタスクは、wait がタブを閉じると外れます")

@@ -430,7 +430,7 @@ class Store:
             if user["id"] != task["id"] and user["edits"] and user["attempt"]
         ]
 
-    def folder_users(self, workspace: str) -> list[sqlite3.Row]:
+    def folder_users(self, *folders: str) -> list[sqlite3.Row]:
         users = self._all(
             "SELECT * FROM tasks WHERE state NOT IN ('done', 'cancelled')"
             " OR EXISTS (SELECT 1 FROM attempts WHERE task_id = tasks.id AND n = tasks.attempt AND closed_at IS NULL)"
@@ -438,7 +438,7 @@ class Store:
             "  WHERE task_id = tasks.id AND pid IS NOT NULL AND finished_at IS NULL)"
             " ORDER BY rowid"
         )
-        return [user for user in users if model.folders_overlap(user["workspace"], workspace)]
+        return [user for user in users if any(model.folders_overlap(user["workspace"], folder) for folder in folders)]
 
     def has_open_tab(self, task: Mapping[str, Any]) -> bool:
         return bool(
