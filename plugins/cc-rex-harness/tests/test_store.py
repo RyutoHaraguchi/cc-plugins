@@ -4,7 +4,7 @@ import unittest
 
 from support import StoreCase
 
-from rexhlib import model
+from rexhlib import inbox, model
 from rexhlib.store import Conflict, NotFound, Stale, Store
 
 
@@ -12,9 +12,6 @@ class Claims(StoreCase):
     def claim(self, task_id, store=None):
         store = store or self.store
         return store.claim_launch(store.task(task_id), None)
-
-    def start(self, task_id):
-        self.store.record_launch(self.claim(task_id), f"block:{task_id}")
 
     def test_one_editor_per_folder_across_runs(self):
         first = self.add_task("first")
@@ -41,7 +38,7 @@ class Claims(StoreCase):
     def test_slot_is_kept_through_attention_and_retry_until_cancelled(self):
         first = self.add_task("first")
         second = self.add_task("second")
-        self.start(first)
+        self.launch(first)
         self.store.raise_attention(self.store.task(first), model.EXITED, "")
         self.assertIsNone(self.claim(second))
         self.store.retry(self.store.task(first), None)
@@ -89,51 +86,37 @@ class Claims(StoreCase):
 
 
 class Reports(StoreCase):
-    def launch(self, task_id):
-        self.store.record_launch(self.store.claim_launch(self.store.task(task_id), None), "block:1")
-
-    def test_only_the_current_attempt_may_report(self):
-        task_id = self.add_task()
-        for attempt in (0, 1):
-            with self.assertRaises(Conflict):
-                self.store.report(task_id, attempt, "done", "x")
+    def test_repeated_done_is_ignored_once_the_turn_was_taken(self):
+        task_id = self.add_task(verify="true")
         self.launch(task_id)
-        self.assertTrue(self.store.report(task_id, 1, "done", "x"))
-        with self.assertRaises(Conflict):
-            self.store.report(task_id, 2, "done", "x")
-        self.store.raise_attention(self.store.task(task_id), model.EXITED, "")
-        self.store.retry(self.store.task(task_id), None)
-        with self.assertRaises(Conflict):
-            self.store.report(task_id, 1, "done", "x")
-        self.launch(task_id)
-        with self.assertRaises(Conflict):
-            self.store.report(task_id, 1, "done", "x")
-        self.assertTrue(self.store.report(task_id, 2, "done", "x"))
-
-    def test_repeated_done_is_accepted_and_ignored_once_the_turn_was_taken(self):
-        task_id = self.add_task()
-        self.launch(task_id)
-        self.store.report(task_id, 1, "done", "x")
+        self.import_report(task_id)
         self.store.finish_turn(self.store.task(task_id))
-        self.assertFalse(self.store.report(task_id, 1, "done", "again"))
-        with self.assertRaises(Conflict):
-            self.store.report(task_id, 1, "fail", "x")
-        self.store.approve(task_id)
-        self.assertFalse(self.store.report(task_id, 1, "done", "again"))
-        self.assertEqual(len(self.store.reports(task_id)), 1)
+        self.import_report(task_id)
+        self.assertEqual((len(self.store.reports(task_id)), self.notices()), (1, []))
 
-    def test_cancelled_task_refuses_reports(self):
+    def test_a_question_after_the_turn_was_taken_is_not_lost(self):
+        task_id = self.add_task(verify="true")
+        self.launch(task_id)
+        self.import_report(task_id)
+        self.store.finish_turn(self.store.task(task_id))
+        self.import_report(task_id, "ask", "もう一点")
+        self.assertEqual(self.notices(), [(task_id, model.REPORT_LATE)])
+        self.assertIsNone(self.store.pending_report(self.store.task(task_id)))
+
+    def test_import_from_an_outdated_view_is_refused(self):
         task_id = self.add_task()
         self.launch(task_id)
-        self.store.cancel(self.store.task(task_id))
-        with self.assertRaises(Conflict):
-            self.store.report(task_id, 1, "done", "x")
+        seen = self.store.task(task_id)
+        self.store.cancel(seen)
+        with self.assertRaises(Stale):
+            self.store.import_report(seen, inbox.Entry("1.json", "done", "x"))
+        self.assertEqual(self.store.reports(task_id), [])
 
 
 class Dependencies(StoreCase):
     def finish(self, task_id):
-        self.store.record_launch(self.store.claim_launch(self.store.task(task_id), None), "block:1")
-        self.store.report(task_id, 1, "done", "x")
+        self.launch(task_id)
+        self.import_report(task_id)
         self.store.finish_turn(self.store.task(task_id))
         self.store.approve(task_id)
 

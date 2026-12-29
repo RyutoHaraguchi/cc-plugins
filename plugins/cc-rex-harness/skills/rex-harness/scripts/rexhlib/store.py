@@ -11,11 +11,12 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 from . import model
+from .inbox import Entry
 
 SCHEMA_VERSION = 1
 SCHEMA = f"""
 CREATE TABLE runs (
-  id TEXT PRIMARY KEY,
+  id TEXT PRIMARY KEY CHECK (id NOT GLOB '*[^a-z0-9]*'),
   name TEXT NOT NULL,
   cwd TEXT NOT NULL,
   env TEXT NOT NULL,
@@ -23,7 +24,7 @@ CREATE TABLE runs (
   created_at REAL NOT NULL
 );
 CREATE TABLE tasks (
-  id TEXT PRIMARY KEY,
+  id TEXT PRIMARY KEY CHECK (id NOT GLOB '*[^a-z0-9]*'),
   run_id TEXT NOT NULL REFERENCES runs(id),
   name TEXT NOT NULL,
   spec TEXT NOT NULL,
@@ -77,6 +78,12 @@ CREATE TABLE reports (
   handled_at REAL
 );
 CREATE INDEX reports_by_task ON reports(task_id, attempt);
+CREATE TABLE imported_files (
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  attempt INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  PRIMARY KEY (task_id, attempt, name)
+);
 CREATE TABLE outbox (
   id INTEGER PRIMARY KEY,
   task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -150,7 +157,7 @@ class Store:
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.home.stat().st_mode & 0o777 != 0o700:
             self.home.chmod(0o700)
-        for name in ("logs", "prompts", "locks"):
+        for name in ("logs", "prompts", "locks", "inbox", "rejected"):
             (self.home / name).mkdir(mode=0o700, exist_ok=True)
 
     def _schema_version(self) -> int:
@@ -416,16 +423,9 @@ class Store:
             now = self.now()
             deadline = now + (model.PREPARE_SECONDS if task["prepare"] else model.START_SECONDS)
             self._db.execute(
-                "UPDATE attempts SET block_id = ?, launched_at = ?, turn_deadline = coalesce(turn_deadline, ?)"
+                "UPDATE attempts SET block_id = ?, launched_at = ?, turn_deadline = ?"
                 " WHERE task_id = ? AND n = ?",
                 (block_id, now, deadline, task["id"], task["attempt"]),
-            )
-
-    def record_prepared(self, task_id: str, attempt: int) -> None:
-        with self._write():
-            self._db.execute(
-                "UPDATE attempts SET turn_deadline = ? WHERE task_id = ? AND n = ? AND turn = 'starting'",
-                (self.now() + model.START_SECONDS, task_id, attempt),
             )
 
     def record_block(self, seen: Mapping[str, Any], block_id: str) -> None:
@@ -526,19 +526,48 @@ class Store:
             self._settle_send(task, "unknown")
             self._raise_attention(task, reason, detail)
 
-    def report(self, task_id: str, attempt: int, kind: str, body: str) -> bool:
+    def import_report(self, seen: Mapping[str, Any], entry: Entry) -> None:
         with self._write():
-            task = self.task(task_id)
-            if attempt < 1 or attempt != task["attempt"] or task["state"] in (model.WAITING, model.CANCELLED):
-                raise Conflict(
-                    f"task {task_id} の試行 {attempt} はもう有効ではありません。作業を止めて、ターンを終えてください"
+            task = self._expect(seen)
+            key = (task["id"], task["attempt"], entry.name.encode("utf-8", "backslashreplace").decode())
+            added = self._db.execute(
+                "INSERT OR IGNORE INTO imported_files (task_id, attempt, name) VALUES (?, ?, ?)", key
+            )
+            if added.rowcount == 0:
+                return
+            if entry.problem is not None:
+                self._notify_once(
+                    task, model.REPORT_REJECTED, f"{entry.problem}。報告として扱わず、{self.home / 'rejected'} に移した"
                 )
-            if task["state"] in (model.VERIFYING, model.APPROVAL, model.DONE):
-                if kind == model.DONE:
-                    return False
-                raise Conflict(f"task {task_id} は完了の報告を受け付け済みです（{model.STATE_LABELS[task['state']]}）")
-            self._insert("reports", task_id=task_id, attempt=attempt, kind=kind, body=body, created_at=self.now())
-            return True
+            elif entry.kind == model.READY:
+                self._db.execute(
+                    "UPDATE attempts SET turn_deadline = ? WHERE task_id = ? AND n = ? AND turn = 'starting'",
+                    (self.now() + model.START_SECONDS, task["id"], task["attempt"]),
+                )
+            elif task["state"] in (model.VERIFYING, model.APPROVAL):
+                if entry.kind != model.DONE:
+                    self._add_report(task, entry, handled_at=self.now())
+                    self._notify_once(task, model.REPORT_LATE, entry.body)
+            else:
+                self._add_report(task, entry, handled_at=None)
+
+    def _add_report(self, task: Mapping[str, Any], entry: Entry, handled_at: Optional[float]) -> None:
+        self._insert(
+            "reports",
+            task_id=task["id"],
+            attempt=task["attempt"],
+            kind=entry.kind,
+            body=entry.body,
+            created_at=self.now(),
+            handled_at=handled_at,
+        )
+
+    def _notify_once(self, task: Mapping[str, Any], kind: str, body: str) -> None:
+        waiting = self._one(
+            "SELECT 1 FROM notices WHERE task_id = ? AND kind = ? AND delivered_at IS NULL", task["id"], kind
+        )
+        if waiting is None:
+            self._notify(task, kind, body)
 
     def _require(self, task: Mapping[str, Any], allowed: bool, action: str) -> None:
         if not allowed:

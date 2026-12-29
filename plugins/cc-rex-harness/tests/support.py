@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import sys
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "rex-harness" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from rexhlib import model  # noqa: E402
+from rexhlib import inbox, model  # noqa: E402
 from rexhlib.engine import Engine  # noqa: E402
 from rexhlib.rexio import RexError, RexNotFound  # noqa: E402
 from rexhlib.store import Store  # noqa: E402
@@ -27,6 +28,8 @@ class FakeClock:
 
 
 class StoreCase(unittest.TestCase):
+    file_numbers = itertools.count()
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -49,6 +52,13 @@ class StoreCase(unittest.TestCase):
         options.setdefault("agent", "claude")
         options.setdefault("spec", f"{name} の依頼")
         return self.store.add_task(run_id or self.run_id, name=name, workspace=workspace or self.repo, **options)
+
+    def launch(self, task_id):
+        self.store.record_launch(self.store.claim_launch(self.store.task(task_id), None), f"block:{task_id}")
+
+    def import_report(self, task_id, kind="done", body="報告"):
+        entry = inbox.Entry(f"{next(self.file_numbers)}.json", kind, body)
+        self.store.import_report(self.store.task(task_id), entry)
 
     def state(self, task_id):
         task = self.store.task(task_id)
@@ -174,8 +184,11 @@ class EngineCase(StoreCase):
         self.tab(task_id).state = model.WORKING
         self.drive()
 
+    def inbox(self, task_id):
+        return inbox.folder(self.store.home, task_id, self.store.task(task_id)["attempt"])
+
     def report(self, task_id, kind="done", body="報告"):
-        self.store.report(task_id, self.store.task(task_id)["attempt"], kind, body)
+        inbox.write(self.store.home, task_id, self.store.task(task_id)["attempt"], kind, body)
 
     def rest(self, task_id, seconds=8):
         self.tab(task_id).state = model.QUIET

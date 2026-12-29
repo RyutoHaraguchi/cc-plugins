@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional, Sequence
 
-from . import codex_sessions, model, prompt, verify, worktree
+from . import codex_sessions, inbox, model, prompt, verify, worktree
 from .rexio import RexError, RexNotFound
 from .store import Stale, Store
 
@@ -34,12 +34,12 @@ class Outcome(NamedTuple):
     error: str = ""
 
 
-def agent_command(task: Mapping[str, Any], attempt: Mapping[str, Any], home: Path, text: str) -> list[str]:
+def agent_command(task: Mapping[str, Any], attempt: Mapping[str, Any], reports: Path, text: str) -> list[str]:
     if task["agent"] == "claude":
         command = [os.environ.get("REXH_AGENT_CMD_CLAUDE", "claude"), "--permission-mode", "auto"]
         command += ["--session-id", attempt["agent_session_id"]]
     else:
-        command = [os.environ.get("REXH_AGENT_CMD_CODEX", "codex"), "--approve-for-me", "--add-dir", str(home)]
+        command = [os.environ.get("REXH_AGENT_CMD_CODEX", "codex"), "--approve-for-me", "--add-dir", str(reports)]
     if task["model"]:
         command += ["--model", task["model"]]
     return [*command, text]
@@ -55,6 +55,7 @@ def close_worker(store: Store, rex: Any, task: Mapping[str, Any]) -> None:
     block_id = attempt["block_id"] or rex.find(model.worker_label(task["id"], task["attempt"]))
     if block_id:
         rex.close(block_id)
+    inbox.remove(store.home, task["id"], task["attempt"])
     store.mark_closed(task["id"], task["attempt"])
 
 
@@ -124,6 +125,7 @@ class Engine:
         self.rex_error = failures[0] if failures else ""
 
     def _steps(self) -> Iterator[tuple[Callable[[Any], None], Any]]:
+        yield from ((self._import_reports, task) for task in self._tasks(model.VERIFYING, model.APPROVAL))
         yield from ((self._check_verification, task) for task in self._tasks(model.VERIFYING))
         yield from ((self._reap_verification, row) for row in self.store.unfinished_verifications())
         yield from ((self._recover_launch, task) for task in self._tasks(model.LAUNCHING))
@@ -134,6 +136,11 @@ class Engine:
 
     def _tasks(self, *states: str) -> list[Any]:
         return self.store.tasks(self.run_id, *states)
+
+    def _import_reports(self, task: Mapping[str, Any]) -> None:
+        for entry in inbox.read(self.store.home, task["id"], task["attempt"]):
+            self.store.import_report(task, entry)
+            inbox.discard(self.store.home, task["id"], task["attempt"], entry)
 
     def _check_verification(self, task: Mapping[str, Any]) -> None:
         verification = self.store.current_verification(task)
@@ -189,6 +196,7 @@ class Engine:
         watched = task["state"] != model.ATTENTION or task["reason"] in model.RESUMES_ON
         block_id = self._locate(task) if watched else None
         observed = self._observe(block_id) if watched else model.Observation(model.QUIET)
+        self._import_reports(task)
         attempt = self.store.attempt(task["id"], task["attempt"])
         if observed.state == model.GONE and self._is_closing(attempt):
             return
@@ -327,10 +335,10 @@ class Engine:
             raise worktree.WorktreeError(f"作業フォルダ {task['workspace']} がない")
         text = prompt.build(task, style)
         (self.store.home / "prompts" / f"{task['id']}-{task['attempt']}.md").write_text(text, encoding="utf-8")
-        attempt = self.store.attempt(task["id"], task["attempt"])
-        command = agent_command(task, attempt, self.store.home, text)
+        reports = inbox.create(self.store.home, task["id"], task["attempt"])
+        command = agent_command(task, self.store.attempt(task["id"], task["attempt"]), reports, text)
         if task["prepare"]:
-            identity = ["--task", task["id"], "--attempt", str(task["attempt"])]
+            identity = ["--task", task["id"], "--attempt", str(task["attempt"]), "--run", task["prepare"]]
             command = [str(prompt.REXH), "__prepare", *identity, "--", *command]
         return self.rex.launch(
             session=run["session_id"],

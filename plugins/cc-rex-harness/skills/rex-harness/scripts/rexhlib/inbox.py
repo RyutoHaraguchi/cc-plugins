@@ -1,0 +1,138 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import time
+from pathlib import Path
+from typing import Iterator, NamedTuple, Optional
+
+from . import model
+
+MAX_BYTES = 256 * 1024
+KINDS = frozenset({model.DONE, model.ASK, model.FAIL, model.READY})
+
+_ESCAPE_SEQUENCE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]PX^_].*?(?:\x1b\\|\x07|$)|[ -/]*[0-~])", re.DOTALL)
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+class InvalidTask(Exception):
+    pass
+
+
+class TooLong(Exception):
+    pass
+
+
+class Closed(Exception):
+    pass
+
+
+class Entry(NamedTuple):
+    name: str
+    kind: str = ""
+    body: str = ""
+    problem: Optional[str] = None
+
+
+def plain_text(text: str) -> str:
+    text = _ESCAPE_SEQUENCE.sub("", text.replace("\r\n", "\n"))
+    return _CONTROL.sub("", text.replace("\r", "\n")).strip()
+
+
+def folder(home: Path, task_id: str, attempt: int) -> Path:
+    if not re.fullmatch(r"[a-z0-9]+", task_id) or attempt < 1:
+        raise InvalidTask(f"task の指定が正しくありません: {task_id} {attempt}")
+    return home / "inbox" / f"{task_id}-{attempt}"
+
+
+def create(home: Path, task_id: str, attempt: int) -> Path:
+    path = folder(home, task_id, attempt)
+    path.mkdir(mode=0o700)
+    return path
+
+
+def remove(home: Path, task_id: str, attempt: int) -> None:
+    path = folder(home, task_id, attempt)
+    discarded = path.with_name(f".removed-{secrets.token_hex(8)}")
+    try:
+        path.rename(discarded)
+    except FileNotFoundError:
+        return
+    if discarded.is_symlink():
+        discarded.unlink()
+    else:
+        shutil.rmtree(discarded, ignore_errors=True)
+
+
+def write(home: Path, task_id: str, attempt: int, kind: str, body: str) -> None:
+    path = folder(home, task_id, attempt)
+    data = json.dumps({"kind": kind, "body": body}, ensure_ascii=False).encode()
+    if len(data) > MAX_BYTES:
+        raise TooLong(f"文章が長すぎます（上限 {MAX_BYTES // 1024} KB）。要点だけを報告してください")
+    name = f"{time.time_ns():020d}-{secrets.token_hex(4)}.json"
+    unfinished = path / f".{name}"
+    try:
+        unfinished.write_bytes(data)
+        unfinished.rename(path / name)
+    except (FileNotFoundError, NotADirectoryError):
+        raise Closed(f"task {task_id} の試行 {attempt} は終わっています。作業を止めて、ターンを終えてください")
+
+
+def read(home: Path, task_id: str, attempt: int) -> Iterator[Entry]:
+    try:
+        parent = os.open(folder(home, task_id, attempt), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        for name in sorted(os.listdir(parent)):
+            if not name.startswith("."):
+                yield _read_entry(parent, name)
+    finally:
+        os.close(parent)
+
+
+def _read_entry(parent: int, name: str) -> Entry:
+    try:
+        file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            if not stat.S_ISREG(os.fstat(file).st_mode):
+                return Entry(name, problem="通常のファイルではない")
+            with open(file, "rb", closefd=False) as source:
+                data = source.read(MAX_BYTES + 1)
+        finally:
+            os.close(file)
+    except OSError as error:
+        return Entry(name, problem=f"開けない（{error.strerror}）")
+    return Entry(name, problem="大きすぎる") if len(data) > MAX_BYTES else _parse(name, data)
+
+
+def _parse(name: str, data: bytes) -> Entry:
+    try:
+        content = json.loads(data.decode("utf-8"))
+        if not isinstance(content, dict) or set(content) != {"kind", "body"}:
+            return Entry(name, problem="項目が正しくない")
+        kind, body = content["kind"], content["body"]
+        if not isinstance(kind, str) or kind not in KINDS or not isinstance(body, str):
+            return Entry(name, problem="種類か本文が正しくない")
+        body.encode("utf-8")
+    except (ValueError, RecursionError):
+        return Entry(name, problem="JSON として読めない")
+    body = plain_text(body)
+    if not body and kind != model.READY:
+        return Entry(name, problem="本文が空")
+    return Entry(name, kind, body)
+
+
+def discard(home: Path, task_id: str, attempt: int, entry: Entry) -> None:
+    source = folder(home, task_id, attempt) / entry.name
+    try:
+        if entry.problem is None:
+            source.unlink()
+        else:
+            source.rename(home / "rejected" / f"{task_id}-{attempt}-{secrets.token_hex(4)}")
+    except OSError:
+        return

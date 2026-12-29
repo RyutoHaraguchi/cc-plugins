@@ -7,15 +7,13 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 from . import model
+from .inbox import plain_text
 
 NO_STYLE = "none"
 PLUGIN_STYLES = Path(__file__).resolve().parents[4] / "styles"
 REXH = Path(__file__).resolve().parents[1] / "rexh"
 TAIL_LINES = 60
 TAIL_CHARACTERS = 4000
-
-_ESCAPE_SEQUENCE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]PX^_].*?(?:\x1b\\|\x07|$)|[ -/]*[0-~])", re.DOTALL)
-_CONTROL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
 
 class StyleError(Exception):
@@ -51,8 +49,7 @@ def load_style(home: Path, name: str) -> str:
 
 
 def terminal_text(text: str) -> str:
-    text = _ESCAPE_SEQUENCE.sub("", text.replace("\r\n", "\n"))
-    return _CONTROL.sub("", text.replace("\r", "\n").expandtabs(4)).strip()
+    return plain_text(text).expandtabs(4)
 
 
 def log_tail(path: str) -> str:

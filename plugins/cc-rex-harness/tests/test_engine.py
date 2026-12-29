@@ -208,9 +208,9 @@ class Questions(EngineCase):
     def test_terminal_escapes_are_removed_from_input(self):
         task_id = self.ask()
         self.rest(task_id)
-        self.store.answer(task_id, "\x1b[31m赤\x1b[0m\r\n次\x03\tx")
+        self.store.answer(task_id, "\x1b[31m赤\x1b[0m\r\n次\x03\n\tx")
         self.drive()
-        self.assertEqual(self.tab(task_id).received, ["赤\n次  x"])
+        self.assertEqual(self.tab(task_id).received, ["赤\n次\n    x"])
 
     def test_answered_by_the_user_in_the_tab(self):
         task_id = self.ask()

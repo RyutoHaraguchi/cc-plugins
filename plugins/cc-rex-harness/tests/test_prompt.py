@@ -46,7 +46,7 @@ class Build(StoreCase):
     def test_retry_carries_every_earlier_failure(self):
         task_id = self.add_task()
         for body, note in (("DB がない", "起動した"), ("権限がない", None)):
-            self.store.record_launch(self.store.claim_launch(self.store.task(task_id), None), "block:1")
+            self.launch(task_id)
             self.store.raise_attention(self.store.task(task_id), model.FAILED, body)
             seen = self.store.task(task_id)
             self.store.retry(seen, prompt.retry_note(seen, ["届かなかった回答"], note))

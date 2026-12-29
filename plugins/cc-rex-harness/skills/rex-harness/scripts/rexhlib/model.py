@@ -62,7 +62,11 @@ GONE = "gone"
 
 ASK = "ask"
 FAIL = "fail"
+READY = "ready"
+
 INTEGRATE = "integrate"
+REPORT_REJECTED = "report_rejected"
+REPORT_LATE = "report_late"
 
 REASON_LABELS = {
     BLOCKED: "worker が確認待ちで止まっている",
@@ -78,7 +82,14 @@ REASON_LABELS = {
     LAUNCH_FAILED: "worker を起動できない",
     DEPENDENCY_CANCELLED: "依存先のタスクが取り消された",
 }
-NOTICE_LABELS = {ASK: "質問", APPROVAL: "承認待ち", INTEGRATE: "統合待ち", **REASON_LABELS}
+NOTICE_LABELS = {
+    ASK: "質問",
+    APPROVAL: "承認待ち",
+    INTEGRATE: "統合待ち",
+    REPORT_REJECTED: "読めない報告",
+    REPORT_LATE: "完了の後に届いた報告",
+    **REASON_LABELS,
+}
 
 RESUMES_ON = {
     BLOCKED: {WORKING, QUIET},

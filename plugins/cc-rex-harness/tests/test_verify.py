@@ -46,8 +46,8 @@ class VerifyCase(StoreCase):
 
     def request(self, command, **options):
         task_id = self.add_task(verify=command, edits=False, **options)
-        self.store.record_launch(self.store.claim_launch(self.store.task(task_id), None), "block:1")
-        self.store.report(task_id, 1, "done", "x")
+        self.launch(task_id)
+        self.import_report(task_id)
         self.store.finish_turn(self.store.task(task_id))
         return self.store.current_verification(self.store.task(task_id))["id"]
 
@@ -143,8 +143,8 @@ class Interruptions(VerifyCase):
     def test_a_cancelled_task_keeps_the_folder_until_its_command_stopped(self):
         task_id = self.add_task("editor", verify="true")
         following = self.add_task("following")
-        self.store.record_launch(self.store.claim_launch(self.store.task(task_id), None), "block:1")
-        self.store.report(task_id, 1, "done", "x")
+        self.launch(task_id)
+        self.import_report(task_id)
         self.store.finish_turn(self.store.task(task_id))
         verification_id = self.store.current_verification(self.store.task(task_id))["id"]
         self.store.claim_verification(verification_id, 1)
