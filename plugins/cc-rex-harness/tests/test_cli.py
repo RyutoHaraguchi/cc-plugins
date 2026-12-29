@@ -1,0 +1,297 @@
+import contextlib
+import fcntl
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from support import SCRIPTS, EngineCase
+
+from rexhlib import cli, inbox, model
+
+REXH = str(SCRIPTS / "rexh")
+
+
+class CliCase(EngineCase):
+    def setUp(self):
+        super().setUp()
+        clean = {name: value for name, value in os.environ.items() if name not in cli.PASSED_ENVIRONMENT}
+        patch = mock.patch.dict(os.environ, {**clean, "REXH_HOME": str(self.store.home)}, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def rexh(self, *argv, stdin=""):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch("sys.stdin", io.StringIO(stdin)):
+            try:
+                code = cli.main(list(argv), rex=self.rex, clock=self.clock)
+            except SystemExit as stop:
+                code = stop.code
+        self.err = err.getvalue()
+        return code, out.getvalue()
+
+    def ok(self, *argv, **options):
+        code, out = self.rexh(*argv, "--json", **options)
+        self.assertEqual(code, 0, self.err)
+        return json.loads(out)
+
+    def add(self, *options, name="task", run=None):
+        spec = () if "--spec-file" in options else ("--spec", "依頼")
+        agent = () if "--agent" in options else ("--agent", "claude")
+        return self.ok("task", "add", "--run", run or self.run_id, "--name", name, *spec, *agent, *options)["id"]
+
+    def wait(self, *script):
+        self.clock.script = iter(script)
+        return self.ok("wait", "--run", self.run_id)
+
+    def tell(self, task_id, kind, body="報告"):
+        def act():
+            self.tab(task_id).state = model.WORKING
+            self.assertEqual(self.rexh(kind, "--task", task_id, "--attempt", "1", body)[0], 0)
+            self.tab(task_id).state = model.QUIET
+
+        return act
+
+
+class Flow(CliCase):
+    def test_question_answer_rejection_approval_and_completion(self):
+        run = self.ok("run", "create", "--name", "検索", "--cwd", self.repo)["run"]
+        self.run_id = run
+        task_id = self.add()
+
+        asked = self.wait(self.tell(task_id, "ask", "どちら?"))
+        self.assertEqual([(n["task"], n["kind"], n["body"]) for n in asked["notices"]], [(task_id, "ask", "どちら?")])
+
+        self.assertEqual(self.wait()["outcome"], "stalled")
+        self.assertEqual(self.ok("answer", task_id, "左")["state"], model.RUNNING)
+        self.assertEqual(self.rexh("answer", task_id, "右")[0], 3)
+
+        finished = self.wait(*[lambda: None] * 8, self.tell(task_id, "done", "できた"))
+        self.assertIn("左", self.tab(task_id).received[0])
+        self.assertEqual([n["kind"] for n in finished["notices"]], ["approval"])
+
+        self.ok("reject", task_id, "--file", "-", stdin="見出しがない\n理由の 2 行目")
+        self.wait(*[lambda: None] * 3, self.tell(task_id, "done"))
+        self.assertIn("見出しがない\n理由の 2 行目", self.tab(task_id).received[1])
+
+        self.assertEqual(self.ok("approve", task_id)["state"], model.DONE)
+        result = self.wait()
+        self.assertEqual((result["outcome"], result["notices"]), ("all_done", []))
+        self.assertEqual(self.rex.tabs, {})
+        self.assertEqual(self.rexh("done", "--task", task_id, "--attempt", "1", "x")[0], 3)
+
+    def test_human_output_names_the_task_the_question_and_the_next_command(self):
+        task_id = self.add(name="検索")
+        self.clock.script = iter([self.tell(task_id, "ask", "どちら?\n理由も")])
+        code, out = self.rexh("wait", "--run", self.run_id)
+        self.assertEqual(code, 0)
+        for part in ("質問", "検索", "どちら?", "理由も", f"rexh answer {task_id}"):
+            self.assertIn(part, out)
+        for command in (["wait", "--run", self.run_id], ["status"], ["show", task_id], ["run", "list"]):
+            code, out = self.rexh(*command)
+            self.assertEqual(code, 0)
+            self.assertIn(task_id if command[0] != "run" else self.run_id, out)
+
+    def test_retry_carries_the_failure_the_note_and_the_unsent_answer(self):
+        task_id = self.add()
+        self.wait(self.tell(task_id, "ask", "どちら?"))
+        self.ok("answer", task_id, "左にする")
+        self.rex.tabs.clear()
+        self.assertEqual([n["kind"] for n in self.wait()["notices"]], ["exited"])
+        self.assertEqual(self.ok("retry", task_id, "--note", "急ぎ")["state"], model.WAITING)
+        self.engine.tick()
+        text = self.tab(task_id).command[-1]
+        for part in ("左にする", "急ぎ", "試行 1", "--attempt 2"):
+            self.assertIn(part, text)
+        self.assertEqual(self.rexh("done", "--task", task_id, "--attempt", "1", "x")[0], 3)
+
+    def test_retry_and_cancel_do_not_go_on_while_the_old_worker_may_be_alive(self):
+        task_id = self.add()
+        self.wait(self.tell(task_id, "fail"))
+        for command in ("retry", "cancel"):
+            self.rex.fail_at["close"] = cli.RexError("閉じられない")
+            self.assertEqual(self.rexh(command, task_id)[0], 1)
+            self.assertEqual(self.state(task_id), (model.ATTENTION, model.FAILED))
+        self.ok("retry", task_id)
+
+    def test_cancel_closes_the_tab_and_strands_dependents(self):
+        first = self.add(name="first")
+        second = self.add("--after", first, name="second")
+        self.engine.tick()
+        self.assertEqual(self.ok("cancel", first)["state"], model.CANCELLED)
+        self.assertEqual(self.rex.tabs, {})
+        self.assertEqual([(n["task"], n["kind"]) for n in self.wait()["notices"]], [(second, "dependency_cancelled")])
+        self.assertEqual(self.rexh("retry", second)[0], 3)
+        self.assertEqual(self.rexh("cancel", first)[0], 3)
+        self.ok("cancel", second)
+        self.assertEqual(self.wait()["outcome"], "all_done")
+
+
+class Waiting(CliCase):
+    def test_a_second_wait_is_refused(self):
+        self.add()
+        with open(self.store.home / "locks" / f"wait-{self.run_id}.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.rexh("wait", "--run", self.run_id)[0], 4)
+        self.assertEqual(self.rex.launches, 0)
+
+    def test_a_notice_that_could_not_be_printed_is_delivered_later(self):
+        task_id = self.add()
+        self.clock.script = iter([self.tell(task_id, "ask", "どちら?")])
+        broken = mock.Mock(write=mock.Mock(side_effect=BrokenPipeError))
+        with mock.patch("sys.stdout", broken), self.assertRaises(BrokenPipeError):
+            cli.main(["wait", "--run", self.run_id], rex=self.rex, clock=self.clock)
+        self.assertEqual([n["body"] for n in self.wait()["notices"]], ["どちら?"])
+        self.assertEqual(self.wait()["notices"], [])
+
+    def test_rex_outage_ends_the_wait_with_its_reason(self):
+        self.add()
+        self.rex.down = True
+        code, out = self.rexh("wait", "--run", self.run_id)
+        self.assertEqual(code, 1)
+        self.assertIn("rex に接続できない", out)
+
+    def test_a_run_moves_to_the_current_session_when_its_own_is_gone(self):
+        self.add()
+        self.rex.session = "session:new"
+        self.wait(*[lambda: self.rex.tabs.clear()] * 3)
+        self.assertEqual(self.store.run(self.run_id)["session_id"], "session:new")
+
+    def test_an_empty_run_does_not_wait_forever(self):
+        self.assertEqual(self.wait()["outcome"], "stalled")
+
+
+class Registration(CliCase):
+    def test_invalid_registrations_are_refused(self):
+        cancelled = self.add(name="cancelled")
+        self.ok("cancel", cancelled)
+        base = ["task", "add", "--run", self.run_id, "--name", "n", "--spec", "s", "--agent", "claude"]
+        cases = [
+            (2, ["task", "add", "--run", "r0", "--name", "n", "--spec", "s", "--agent", "claude"]),
+            (2, ["task", "add", "--run", self.run_id, "--name", "n", "--spec", " ", "--agent", "claude"]),
+            (2, ["task", "add", "--run", self.run_id, "--name", "n", "--spec", "s", "--agent", "gemini"]),
+            (2, [*base, "--style", "missing"]),
+            (2, [*base, "--after", "t0"]),
+            (3, [*base, "--after", cancelled]),
+            (2, [*base, "--workspace", str(self.root / "gone")]),
+            (2, [*base, "--base", "main"]),
+            (2, [*base, "--prepare", "make"]),
+            (2, [*base, "--worktree", "x", "--workspace", self.repo]),
+            (2, [*base, "--worktree", "not-a-repository"]),
+            (2, [*base, "--verify-timeout", "0"]),
+            (2, [*base, "--spec-file", str(self.root / "gone")]),
+        ]
+        for expected, argv in cases:
+            with self.subTest(argv[-2:]):
+                self.assertEqual(self.rexh(*argv)[0], expected)
+        self.assertEqual(len(self.store.tasks(self.run_id)), 1)
+
+    def test_default_style_is_used_and_can_be_turned_off(self):
+        (self.store.home / "styles").mkdir()
+        (self.store.home / "styles" / "tdd.md").write_text("テストを先に書く")
+        (self.store.home / "config.json").write_text('{"default_style": "tdd"}')
+        styled, plain = self.add("--read-only"), self.add("--read-only", "--style", "none")
+        self.engine.tick()
+        self.assertIn("テストを先に書く", self.tab(styled).command[-1])
+        self.assertNotIn("テストを先に書く", self.tab(plain).command[-1])
+
+    def test_only_configured_account_folders_reach_the_worker(self):
+        plain = self.ok("run", "create", "--name", "a", "--cwd", self.repo)["run"]
+        with mock.patch.dict(os.environ, {"CODEX_HOME": "/c", "CLAUDE_CONFIG_DIR": ""}):
+            configured = self.ok("run", "create", "--name", "b", "--cwd", self.repo)["run"]
+        for run, expected in ((plain, {}), (configured, {"CODEX_HOME": "/c"})):
+            task_id = self.add("--read-only", run=run)
+            self.start_engine(run).tick()
+            self.assertEqual(self.tab(task_id).env, {**expected, "REXH_HOME": str(self.store.home)})
+
+    def test_a_run_needs_a_rex_tab_and_an_existing_folder(self):
+        self.assertEqual(self.rexh("run", "create", "--name", "a", "--cwd", str(self.root / "gone"))[0], 2)
+        self.rex.session = None
+        self.assertEqual(self.rexh("run", "create", "--name", "a", "--cwd", self.repo)[0], 2)
+
+    @unittest.skipUnless(sys.platform == "darwin", "大文字と小文字を区別しないファイルシステムだけ")
+    def test_another_spelling_of_the_folder_is_the_same_folder(self):
+        spelled = self.repo[: -len("repo")] + "REPO"
+        if not os.path.isdir(spelled):
+            self.skipTest("大文字と小文字を区別するファイルシステム")
+        self.assertEqual(self.ok("run", "create", "--name", "a", "--cwd", spelled)["cwd"], self.repo)
+
+    def test_agent_commands(self):
+        claude = self.add("--read-only", "--model", "opus")
+        codex = self.add("--read-only", "--agent", "codex")
+        with mock.patch.dict(os.environ, {"REXH_AGENT_CMD_CODEX": "/fake/codex"}):
+            self.engine.tick()
+        command = self.tab(claude).command
+        self.assertEqual(command[:4], ["claude", "--permission-mode", "auto", "--session-id"])
+        self.assertRegex(command[4], re.compile("^[0-9a-f-]{36}$"))
+        self.assertEqual(command[5:7], ["--model", "opus"])
+        self.assertEqual(self.tab(codex).command[:2], ["/fake/codex", "--approve-for-me"])
+
+
+class WorkerCommands(CliCase):
+    def test_exit_codes(self):
+        task_id = self.add()
+        self.engine.tick()
+        attempt = ["--task", task_id, "--attempt", "1"]
+        cases = [
+            (0, ["done", *attempt, "できた"]),
+            (3, ["done", "--task", task_id, "--attempt", "2", "x"]),
+            (2, ["done", "--task", f"../{task_id}", "--attempt", "1", "x"]),
+            (2, ["done", *attempt, " "]),
+            (2, ["done", *attempt]),
+            (2, ["done", *attempt, "x", "--file", "-"]),
+            (2, ["done", *attempt, "x" * (inbox.MAX_BYTES + 1)]),
+            (2, ["done", *attempt, "--file", str(self.root / "gone")]),
+        ]
+        for expected, argv in cases:
+            with self.subTest(argv[:6]):
+                self.assertEqual(self.rexh(*argv)[0], expected)
+        self.assertEqual(len(list(self.inbox(task_id).iterdir())), 1)
+
+    def test_reporting_never_opens_the_ledger(self):
+        home = self.root / "worker-view"
+        (home / "inbox").mkdir(parents=True)
+        inbox.create(home, "t1", 1)
+        environment = {**os.environ, "REXH_HOME": str(home)}
+        for kind in ("done", "ask", "fail"):
+            subprocess.run(
+                [sys.executable, REXH, kind, "--task", "t1", "--attempt", "1", "--file", "-"],
+                input="本文".encode(),
+                env=environment,
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+        self.assertEqual([path.name for path in home.iterdir()], ["inbox"])
+        self.assertEqual([entry.kind for entry in inbox.read(home, "t1", 1)], ["done", "ask", "fail"])
+
+
+class Prepare(CliCase):
+    def prepared(self, command):
+        task_id = self.add()
+        self.engine.tick()
+        agent = [sys.executable, "-c", "open('agent', 'w').write('起動した')"]
+        argv = [sys.executable, REXH, "__prepare", "--task", task_id, "--attempt", "1", "--run", command, "--", *agent]
+        result = subprocess.run(argv, cwd=self.repo, capture_output=True)
+        self.engine.tick()
+        return task_id, result.returncode, (Path(self.repo) / "agent").exists()
+
+    def test_the_agent_starts_after_the_command_succeeds(self):
+        task_id, code, started = self.prepared("echo ok > prepared")
+        self.assertEqual((code, started, (Path(self.repo) / "prepared").exists()), (0, True, True))
+        self.assertEqual(self.state(task_id), model.RUNNING)
+        self.assertEqual(self.store.reports(task_id), [])
+
+    def test_the_agent_does_not_start_after_a_failure(self):
+        task_id, code, started = self.prepared("exit 7")
+        self.assertEqual((code, started), (1, False))
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.FAILED))
+        self.assertIn("終了コード 7", self.store.task(task_id)["detail"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -157,12 +157,11 @@ class Decision(NamedTuple):
 def _next_turn(now: Situation) -> str:
     if now.observed == GONE:
         return ENDED
-    if now.observed == WORKING:
-        return RUNNING
-    if now.observed == QUIET and now.settled:
-        if now.turn == RUNNING or (now.turn == STARTING and now.report):
-            return ENDED
-    return now.turn
+    started = now.observed == WORKING or (now.turn == STARTING and now.report is not None)
+    turn = RUNNING if started else now.turn
+    if turn == RUNNING and now.observed == QUIET and now.settled:
+        return ENDED
+    return turn
 
 
 def decide(now: Situation) -> Decision:
@@ -208,7 +207,7 @@ def _decide_running(now: Situation, turn: str) -> Decision:
         if now.queued_input:
             return Decision(SEND, turn)
         return Decision(FINISH, turn) if now.report else Decision(RAISE, turn, NO_REPORT)
-    if turn == STARTING and now.overdue and not now.report:
+    if turn == STARTING and now.overdue:
         return Decision(RAISE, turn, NOT_STARTED)
     if now.report and now.report_age >= DONE_REPORT_SECONDS:
         return Decision(RAISE, turn, TURN_OPEN)

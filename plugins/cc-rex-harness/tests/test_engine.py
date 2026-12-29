@@ -90,6 +90,15 @@ class Turns(EngineCase):
         self.drive(8)
         self.assertEqual(self.state(task_id), model.DONE)
 
+    def test_a_question_from_an_unseen_turn_still_gets_its_answer(self):
+        task_id = self.start()
+        self.report(task_id, "ask", "どちら?")
+        self.drive(2)
+        self.assertEqual(self.state(task_id), model.ASKING)
+        self.store.answer(task_id, "左")
+        self.drive(5)
+        self.assertEqual(self.tab(task_id).received, ["左"])
+
     def test_no_sign_of_work_for_a_minute(self):
         task_id = self.start()
         self.drive(58)

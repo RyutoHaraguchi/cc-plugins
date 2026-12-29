@@ -19,12 +19,14 @@ from rexhlib.store import Store  # noqa: E402
 class FakeClock:
     def __init__(self):
         self.time = 1_000_000.0
+        self.script = iter(())
 
     def now(self):
         return self.time
 
     def sleep(self, seconds):
         self.time += seconds
+        next(self.script, lambda: None)()
 
 
 class StoreCase(unittest.TestCase):
@@ -91,6 +93,7 @@ class FakeRex:
         self.crash_at = None
         self.fail_at = {}
         self.launches = 0
+        self.session = "session:main"
 
     def _enter(self, call):
         if self.down:
@@ -108,11 +111,11 @@ class FakeRex:
 
     def current_session(self):
         self._enter("current_session")
-        return "session:main"
+        return self.session
 
     def sessions(self):
         self._enter("sessions")
-        return ["session:main"]
+        return [self.session] if self.session else []
 
     def find(self, label):
         self._enter("find")
