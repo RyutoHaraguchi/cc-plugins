@@ -121,7 +121,9 @@ class Reports(StoreCase):
         self.import_report(task_id)
         self.store.finish_turn(self.store.task(task_id))
         self.import_report(task_id, "ask", "もう一点")
-        self.assertEqual(self.notices(), [(task_id, model.REPORT_LATE)])
+        self.import_report(task_id, "fail", "データを消した")
+        late = [(row["kind"], row["body"]) for row in self.store.undelivered_notices(self.run_id)]
+        self.assertEqual(late, [(model.REPORT_LATE, "もう一点"), (model.REPORT_LATE, "データを消した")])
         self.assertIsNone(self.store.pending_report(self.store.task(task_id)))
 
     def test_import_from_an_outdated_view_is_refused(self):

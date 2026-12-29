@@ -602,7 +602,7 @@ class Store:
             elif task["state"] in (model.VERIFYING, model.APPROVAL):
                 if entry.kind != model.DONE:
                     self._add_report(task, entry, handled_at=self.now())
-                    self._notify_once(task, model.REPORT_LATE, entry.body)
+                    self._notify(task, model.REPORT_LATE, entry.body)
             else:
                 self._add_report(task, entry, handled_at=None)
                 if entry.kind == model.DONE:

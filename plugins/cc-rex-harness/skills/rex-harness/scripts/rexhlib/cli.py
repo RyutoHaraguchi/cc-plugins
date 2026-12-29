@@ -499,6 +499,12 @@ def _seconds(value: str) -> float:
     return seconds
 
 
+def _filled(value: str) -> str:
+    if not value.strip():
+        raise ValueError(value)
+    return value
+
+
 def _name(value: str) -> str:
     if not value.strip() or value != inbox.plain_text(value) or "\n" in value:
         raise ValueError(value)
@@ -543,17 +549,19 @@ def _parser() -> argparse.ArgumentParser:
     spec.add_argument("--spec", metavar="TEXT", help="依頼文")
     spec.add_argument("--spec-file", metavar="F", help="依頼文のファイル（- は標準入力）")
     task_add.add_argument("--agent", required=True, choices=("claude", "codex"))
-    task_add.add_argument("--model")
-    task_add.add_argument("--after", action="append", default=[], metavar="TASK", help="依存先（繰り返し可）")
-    task_add.add_argument("--verify", metavar="CMD", help="完了を確かめるコマンド。なければ main の承認を待つ")
+    task_add.add_argument("--model", type=_filled)
+    task_add.add_argument("--after", action="append", default=[], type=_filled, metavar="TASK", help="依存先（繰り返し可）")
+    task_add.add_argument("--verify", type=_filled, metavar="CMD", help="完了を確かめるコマンド。なければ main の承認を待つ")
     task_add.add_argument("--verify-timeout", type=_seconds, default=600, metavar="SEC", help="既定は 600 秒")
     task_add.add_argument("--read-only", action="store_true", help="編集しないタスク（同じフォルダで並列に動く）")
-    task_add.add_argument("--style", metavar="NAME", help="作業流儀（none でなし）")
+    task_add.add_argument("--style", type=_filled, metavar="NAME", help="作業流儀（none でなし）")
     place = task_add.add_mutually_exclusive_group()
-    place.add_argument("--worktree", metavar="BRANCH", help="専用 worktree と branch を作って作業する")
-    place.add_argument("--workspace", metavar="DIR", help="run と違うフォルダで作業する")
-    task_add.add_argument("--base", metavar="REF", help="worktree の起点（既定は起動時の HEAD）")
-    task_add.add_argument("--prepare", metavar="CMD", help="worker を起動するたびに、その前に worktree で実行するコマンド")
+    place.add_argument("--worktree", type=_filled, metavar="BRANCH", help="専用 worktree と branch を作って作業する")
+    place.add_argument("--workspace", type=_filled, metavar="DIR", help="run と違うフォルダで作業する")
+    task_add.add_argument("--base", type=_filled, metavar="REF", help="worktree の起点（既定は起動時の HEAD）")
+    task_add.add_argument(
+        "--prepare", type=_filled, metavar="CMD", help="worker を起動するたびに、その前に worktree で実行するコマンド"
+    )
 
     add(commands, "wait", _wait, "タスクを進め、main の対応が必要になったら終了する").add_argument("--run", required=True)
     add(commands, "status", _status, "run とタスクの状態（省略時は終わっていない run すべて）").add_argument("--run")

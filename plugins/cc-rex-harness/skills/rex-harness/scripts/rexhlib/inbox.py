@@ -82,9 +82,13 @@ def write(home: Path, task_id: str, attempt: int, kind: str, body: str) -> None:
         raise Closed(f"task {task_id} の試行 {attempt} は終わっています。作業を止めて、ターンを終えてください")
 
 
+def _open_folder(home: Path, task_id: str, attempt: int) -> int:
+    return os.open(folder(home, task_id, attempt), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
 def read(home: Path, task_id: str, attempt: int) -> Iterator[Entry]:
     try:
-        parent = os.open(folder(home, task_id, attempt), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent = _open_folder(home, task_id, attempt)
     except OSError:
         return
     try:
@@ -128,11 +132,17 @@ def _parse(name: str, data: bytes) -> Entry:
 
 
 def discard(home: Path, task_id: str, attempt: int, entry: Entry) -> None:
-    source = folder(home, task_id, attempt) / entry.name
     try:
-        if entry.problem is None:
-            source.unlink()
-        else:
-            source.rename(home / "rejected" / f"{task_id}-{attempt}-{secrets.token_hex(4)}")
+        parent = _open_folder(home, task_id, attempt)
     except OSError:
         return
+    try:
+        if entry.problem is None:
+            os.unlink(entry.name, dir_fd=parent)
+        else:
+            rejected = home / "rejected" / f"{task_id}-{attempt}-{secrets.token_hex(4)}"
+            os.rename(entry.name, rejected, src_dir_fd=parent)
+    except OSError:
+        return
+    finally:
+        os.close(parent)

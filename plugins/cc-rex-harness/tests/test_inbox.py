@@ -64,6 +64,21 @@ class Untrusted(InboxCase):
         self.assert_set_aside()
         self.assertEqual(outside.read_text(), SECRET)
 
+    def test_removing_a_report_does_not_follow_a_folder_replaced_meanwhile(self):
+        outside, moved = self.root / "outside", self.root / "moved"
+        outside.mkdir()
+        self.drop("good.json", SECRET)
+        self.drop("bad.json", "{")
+        for name in ("good.json", "bad.json"):
+            (outside / name).write_text("残す")
+        entries = list(inbox.read(self.store.home, self.task_id, 1))
+        self.inbox(self.task_id).rename(moved)
+        self.inbox(self.task_id).symlink_to(outside)
+        for entry in entries:
+            inbox.discard(self.store.home, self.task_id, 1, entry)
+        self.assertEqual(sorted(entry.name for entry in entries), ["bad.json", "good.json"])
+        self.assertEqual(sorted(os.listdir(outside)), ["bad.json", "good.json"])
+
     def test_pipes_and_folders_do_not_block(self):
         os.mkfifo(self.inbox(self.task_id) / "pipe.json")
         self.assert_set_aside()

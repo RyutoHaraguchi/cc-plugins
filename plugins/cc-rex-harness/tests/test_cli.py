@@ -291,6 +291,16 @@ class Registration(CliCase):
                 self.assertEqual(self.rexh(*argv)[0], expected)
         self.assertEqual(len(self.store.tasks(self.run_id)), 1)
 
+    def test_empty_options_are_refused(self):
+        base = ["task", "add", "--run", self.run_id, "--name", "n", "--spec", "s", "--agent", "claude"]
+        for option in ("--worktree", "--workspace", "--base", "--prepare", "--verify", "--model", "--style", "--after"):
+            branch = ["--worktree", "x"] if option in ("--base", "--prepare") else []
+            for value in ("", " "):
+                with self.subTest(option=option, value=value):
+                    self.assertEqual(self.rexh(*base, *branch, option, value)[0], 2)
+                    self.assertIn(option, self.err)
+        self.assertEqual(self.store.tasks(self.run_id), [])
+
     def test_default_style_is_used_and_can_be_turned_off(self):
         (self.store.home / "styles").mkdir()
         (self.store.home / "styles" / "tdd.md").write_text("テストを先に書く")
