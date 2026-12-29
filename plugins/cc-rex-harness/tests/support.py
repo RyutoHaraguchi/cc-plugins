@@ -58,6 +58,9 @@ class StoreCase(unittest.TestCase):
     def launch(self, task_id):
         self.store.record_launch(self.store.claim_launch(self.store.task(task_id), None), f"block:{task_id}")
 
+    def close_tab(self, task_id):
+        self.store.mark_closed(task_id, self.store.task(task_id)["attempt"])
+
     def import_report(self, task_id, kind="done", body="報告"):
         entry = inbox.Entry(f"{next(self.file_numbers)}.json", kind, body)
         self.store.import_report(self.store.task(task_id), entry)

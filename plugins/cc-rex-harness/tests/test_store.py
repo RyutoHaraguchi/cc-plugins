@@ -35,7 +35,7 @@ class Claims(StoreCase):
         for task_id in (editor, reader, elsewhere):
             self.assertIsNotNone(self.claim(task_id))
 
-    def test_slot_is_kept_through_attention_and_retry_until_cancelled(self):
+    def test_slot_is_kept_through_attention_retry_and_cancel_until_the_tab_is_closed(self):
         first = self.add_task("first")
         second = self.add_task("second")
         self.launch(first)
@@ -44,14 +44,35 @@ class Claims(StoreCase):
         self.store.retry(self.store.task(first), None)
         self.assertEqual(self.state(first), model.WAITING)
         self.assertIsNone(self.claim(second))
-        self.store.cancel(self.store.task(first))
+        self.store.cancel(first)
+        self.assertIsNone(self.claim(second))
+        self.close_tab(first)
         self.assertIsNotNone(self.claim(second))
+
+    def test_a_retried_task_starts_only_after_its_old_tab_is_closed(self):
+        task_id = self.add_task(edits=False)
+        self.launch(task_id)
+        self.store.raise_attention(self.store.task(task_id), model.BLOCKED, "")
+        self.store.retry(self.store.task(task_id), None)
+        self.assertIsNone(self.claim(task_id))
+        self.close_tab(task_id)
+        self.assertEqual(self.claim(task_id)["attempt"], 2)
+
+    def test_retry_from_an_outdated_view_is_refused(self):
+        task_id = self.add_task()
+        self.launch(task_id)
+        self.store.raise_attention(self.store.task(task_id), model.BLOCKED, "")
+        seen = self.store.task(task_id)
+        self.store.resume(seen, model.RUNNING)
+        with self.assertRaises((Conflict, Stale)):
+            self.store.retry(seen, None)
+        self.assertEqual(self.state(task_id), model.RUNNING)
 
     def test_a_stranded_task_that_never_started_does_not_hold_the_slot(self):
         first = self.add_task("first")
         stranded = self.add_task("stranded", after=[first])
         independent = self.add_task("independent")
-        self.store.cancel(self.store.task(first))
+        self.store.cancel(first)
         self.assertEqual(self.state(stranded), (model.ATTENTION, model.DEPENDENCY_CANCELLED))
         self.assertIsNotNone(self.claim(independent))
 
@@ -80,7 +101,7 @@ class Claims(StoreCase):
     def test_claim_from_an_outdated_view_is_refused(self):
         task_id = self.add_task()
         seen = self.store.task(task_id)
-        self.store.cancel(seen)
+        self.store.cancel(task_id)
         with self.assertRaises(Stale):
             self.store.claim_launch(seen, None)
 
@@ -107,7 +128,7 @@ class Reports(StoreCase):
         task_id = self.add_task()
         self.launch(task_id)
         seen = self.store.task(task_id)
-        self.store.cancel(seen)
+        self.store.cancel(task_id)
         with self.assertRaises(Stale):
             self.store.import_report(seen, inbox.Entry("1.json", "done", "x"))
         self.assertEqual(self.store.reports(task_id), [])
@@ -188,7 +209,7 @@ class Dependencies(StoreCase):
     def test_dependencies_must_be_live_tasks_of_the_same_run(self):
         foreign = self.add_task("foreign", run_id=self.add_run())
         cancelled = self.add_task("cancelled")
-        self.store.cancel(self.store.task(cancelled))
+        self.store.cancel(cancelled)
         for dependency, error in (("t0", NotFound), (foreign, NotFound), (cancelled, Conflict)):
             with self.subTest(dependency), self.assertRaises(error):
                 self.add_task(after=[dependency])
@@ -198,12 +219,12 @@ class Dependencies(StoreCase):
         first = self.add_task("first")
         second = self.add_task("second", after=[first])
         third = self.add_task("third", after=[second])
-        self.assertEqual([row["id"] for row in self.store.cancel(self.store.task(first))], [second])
+        self.assertEqual([row["id"] for row in self.store.cancel(first)], [second])
         self.assertEqual(self.state(second), (model.ATTENTION, model.DEPENDENCY_CANCELLED))
         self.assertEqual(self.state(third), model.WAITING)
         with self.assertRaises(Conflict):
             self.store.check_retry(second)
-        self.store.cancel(self.store.task(second))
+        self.store.cancel(second)
         self.assertEqual(self.state(third), (model.ATTENTION, model.DEPENDENCY_CANCELLED))
         self.assertEqual(self.notices(), [(second, model.DEPENDENCY_CANCELLED), (third, model.DEPENDENCY_CANCELLED)])
 
@@ -225,7 +246,7 @@ class Commands(StoreCase):
         task_id = self.add_task()
         self.store.claim_launch(self.store.task(task_id), None)
         with self.assertRaises(Conflict):
-            self.store.check_cancel(task_id)
+            self.store.cancel(task_id)
 
     def test_home_is_private_and_survives_reopening(self):
         task_id = self.add_task("覚えている")

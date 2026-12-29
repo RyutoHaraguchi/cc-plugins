@@ -64,7 +64,6 @@ CREATE TABLE attempts (
   turn_deadline REAL,
   claimed_at REAL NOT NULL,
   launched_at REAL,
-  closing_at REAL,
   closed_at REAL,
   PRIMARY KEY (task_id, n)
 );
@@ -401,24 +400,36 @@ class Store:
     def folder_holders(self, task: Mapping[str, Any]) -> list[sqlite3.Row]:
         if not task["edits"]:
             return []
-        holders = self._all(
-            "SELECT * FROM tasks WHERE id != ? AND edits = 1 AND attempt > 0 AND ("
-            " state NOT IN ('done', 'cancelled') OR EXISTS ("
-            "  SELECT 1 FROM verifications WHERE task_id = tasks.id AND pid IS NOT NULL AND finished_at IS NULL))"
-            " ORDER BY rowid",
-            task["id"],
-        )
-        return [holder for holder in holders if model.folders_overlap(holder["workspace"], task["workspace"])]
+        return [
+            user
+            for user in self.folder_users(task["workspace"])
+            if user["id"] != task["id"] and user["edits"] and user["attempt"]
+        ]
 
-    def unfinished_in(self, workspace: str) -> list[sqlite3.Row]:
-        return self._all(
-            "SELECT * FROM tasks WHERE workspace = ? AND state NOT IN ('done', 'cancelled') ORDER BY rowid", workspace
+    def folder_users(self, workspace: str) -> list[sqlite3.Row]:
+        users = self._all(
+            "SELECT * FROM tasks WHERE state NOT IN ('done', 'cancelled')"
+            " OR EXISTS (SELECT 1 FROM attempts WHERE task_id = tasks.id AND n = tasks.attempt AND closed_at IS NULL)"
+            " OR EXISTS (SELECT 1 FROM verifications"
+            "  WHERE task_id = tasks.id AND pid IS NOT NULL AND finished_at IS NULL)"
+            " ORDER BY rowid"
         )
+        return [user for user in users if model.folders_overlap(user["workspace"], workspace)]
+
+    def has_open_tab(self, task: Mapping[str, Any]) -> bool:
+        return bool(
+            self._one(
+                "SELECT 1 FROM attempts WHERE task_id = ? AND n = ? AND closed_at IS NULL", task["id"], task["attempt"]
+            )
+        )
+
+    def can_launch(self, task: Mapping[str, Any]) -> bool:
+        return not (self.unmet_dependencies(task) or self.folder_holders(task) or self.has_open_tab(task))
 
     def claim_launch(self, seen: Mapping[str, Any], agent_session_id: Optional[str]) -> Optional[sqlite3.Row]:
         with self._write():
             task = self._expect(seen)
-            if self.unmet_dependencies(task) or self.folder_holders(task):
+            if not self.can_launch(task):
                 return None
             self._move(task["id"], model.LAUNCHING)
             self._db.execute("UPDATE tasks SET attempt = attempt + 1 WHERE id = ?", (task["id"],))
@@ -632,23 +643,15 @@ class Store:
 
     def retry(self, seen: Mapping[str, Any], note: Optional[str]) -> None:
         with self._write():
-            task = self.check_retry(seen["id"])
-            if task["attempt"] != seen["attempt"]:
-                raise Stale(seen["id"])
+            task = self.check_retry(self._expect(seen)["id"])
             self._move(task["id"], model.WAITING)
             self._handle_reports(task)
             self._db.execute("UPDATE tasks SET rejections = 0, note = ? WHERE id = ?", (note, task["id"]))
 
-    def check_cancel(self, task_id: str) -> sqlite3.Row:
-        task = self.task(task_id)
-        self._require(task, model.CANCELLED in model.TRANSITIONS[task["state"]], "取り消し")
-        return task
-
-    def cancel(self, seen: Mapping[str, Any]) -> list[sqlite3.Row]:
+    def cancel(self, task_id: str) -> list[sqlite3.Row]:
         with self._write():
-            task = self.check_cancel(seen["id"])
-            if task["attempt"] != seen["attempt"]:
-                raise Stale(seen["id"])
+            task = self.task(task_id)
+            self._require(task, model.CANCELLED in model.TRANSITIONS[task["state"]], "取り消し")
             self._move(task["id"], model.CANCELLED)
             stranded = [row for row in self.dependents(task["id"]) if row["state"] == model.WAITING]
             for dependent in stranded:
@@ -657,25 +660,15 @@ class Store:
                 )
             return stranded
 
-    def mark_closing(self, seen: Mapping[str, Any]) -> None:
-        with self._write():
-            self._db.execute(
-                "UPDATE attempts SET closing_at = ? WHERE task_id = ? AND n = ?",
-                (self.now(), seen["id"], seen["attempt"]),
-            )
-
     def mark_closed(self, task_id: str, attempt: int) -> None:
         with self._write():
             self._db.execute(
                 "UPDATE attempts SET closed_at = ? WHERE task_id = ? AND n = ?", (self.now(), task_id, attempt)
             )
 
-    def finished_with_open_tab(self, run_id: str) -> list[sqlite3.Row]:
-        return self._all(
-            "SELECT tasks.* FROM tasks JOIN attempts ON attempts.task_id = tasks.id AND attempts.n = tasks.attempt"
-            " WHERE tasks.run_id = ? AND tasks.state IN ('done', 'cancelled') AND attempts.closed_at IS NULL",
-            run_id,
-        )
+    def tasks_with_leftover_tab(self, run_id: str) -> list[sqlite3.Row]:
+        settled = self.tasks(run_id, model.WAITING, model.DONE, model.CANCELLED)
+        return [task for task in settled if self.has_open_tab(task)]
 
     def integrate(self, task_id: str, into: Iterable[str] = ()) -> list[sqlite3.Row]:
         with self._write():

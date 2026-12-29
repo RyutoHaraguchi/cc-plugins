@@ -91,6 +91,8 @@ def _obstacles(store: Store, task: Mapping[str, Any]) -> list[str]:
         f"{row['id']}（{row['name']}）の{'統合の記録' if row['state'] == model.DONE else '完了'}"
         for row in store.unmet_dependencies(task)
     ]
+    if store.has_open_tab(task):
+        unmet.append("前の worker のタブが閉じること")
     return unmet or [
         f"フォルダを使っている {row['id']}（{row['name']}、{model.STATE_LABELS[row['state']]}、run {row['run_id']}）の完了"
         for row in store.folder_holders(task)
@@ -369,6 +371,13 @@ def _confirm(ctx: Context, task_id: str, message: str) -> None:
     ctx.show(_task_data(ctx.store, task), f"task {task_id}（{task['name']}）{message}")
 
 
+def _close_tab(ctx: Context, task: Mapping[str, Any]) -> None:
+    try:
+        engine.close_worker(ctx.store, ctx.rex, task)
+    except RexError as error:
+        print(f"rexh: worker のタブをまだ閉じていません。次の wait が閉じます（{error}）", file=sys.stderr)
+
+
 def _answer(ctx: Context, args: argparse.Namespace) -> None:
     ctx.store.answer(args.task, prompt.answer(_text(args)))
     _confirm(ctx, args.task, "への回答を記録しました。wait が worker に届けます")
@@ -381,7 +390,7 @@ def _approve(ctx: Context, args: argparse.Namespace) -> None:
             f"task {task['id']} の worker がまだ動いています。wait を動かすと、ターンが終わってからもう一度承認を求めます"
         )
     ctx.store.approve(args.task)
-    inbox.remove(ctx.store.home, task["id"], task["attempt"])
+    _close_tab(ctx, task)
     _confirm(ctx, args.task, "を承認しました")
 
 
@@ -397,15 +406,15 @@ def _retry(ctx: Context, args: argparse.Namespace) -> None:
         for row in ctx.store.inputs(task["id"])
         if row["attempt"] == task["attempt"] and row["state"] != "sent"
     ]
-    engine.close_worker(ctx.store, ctx.rex, task)
     ctx.store.retry(task, prompt.retry_note(task, unsent, args.note))
+    _close_tab(ctx, task)
     _confirm(ctx, args.task, "を待機に戻しました。wait が新しい worker を起動します")
 
 
 def _cancel(ctx: Context, args: argparse.Namespace) -> None:
-    task = ctx.store.check_cancel(args.task)
-    engine.close_worker(ctx.store, ctx.rex, task)
-    stranded = ctx.store.cancel(task)
+    stranded = ctx.store.cancel(args.task)
+    task = ctx.store.task(args.task)
+    _close_tab(ctx, task)
     message = "を取り消しました。フォルダの変更は戻していません" if task["attempt"] else "を取り消しました"
     if stranded:
         message += "\n要対応になった後続: " + "、".join(f"{row['id']}（{row['name']}）" for row in stranded)
@@ -424,7 +433,7 @@ def _worktree_remove(ctx: Context, args: argparse.Namespace) -> None:
     task = ctx.store.task(args.task)
     if not task["branch"]:
         raise UsageError(f"task {task['id']} に専用の worktree はありません")
-    users = ctx.store.unfinished_in(task["workspace"])
+    users = ctx.store.folder_users(task["workspace"])
     if users:
         raise Conflict("worktree を使うタスクが残っています: " + "、".join(f"{row['id']}（{row['name']}）" for row in users))
     worktree.remove(ctx.store.run(task["run_id"])["cwd"], task["workspace"], task["branch"])

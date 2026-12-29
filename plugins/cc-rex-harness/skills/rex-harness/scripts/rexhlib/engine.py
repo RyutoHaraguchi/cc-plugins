@@ -13,7 +13,6 @@ from .store import Stale, Store
 
 POLL_SECONDS = 1.0
 LAUNCH_GRACE_SECONDS = 15.0
-CLOSING_SECONDS = 30.0
 SPAWN_SECONDS = 10.0
 REX_FAILURE_SECONDS = 30.0
 
@@ -46,27 +45,27 @@ def agent_command(task: Mapping[str, Any], attempt: Mapping[str, Any], reports: 
     return [*command, text]
 
 
-def observe_worker(store: Store, rex: Any, task: Mapping[str, Any]) -> model.Observation:
+def find_tab(store: Store, rex: Any, task: Mapping[str, Any]) -> Optional[str]:
     block_id = store.attempt(task["id"], task["attempt"])["block_id"]
     if block_id is None:
         block_id = rex.find(model.worker_label(task["id"], task["attempt"]))
-        if block_id is None:
-            return model.Observation(model.GONE)
-        store.record_block(task, block_id)
-    return rex.observe(block_id)
+        if block_id is not None:
+            store.record_block(task, block_id)
+    return block_id
+
+
+def observe_worker(store: Store, rex: Any, task: Mapping[str, Any]) -> model.Observation:
+    block_id = find_tab(store, rex, task)
+    return rex.observe(block_id) if block_id else model.Observation(model.GONE)
 
 
 def close_worker(store: Store, rex: Any, task: Mapping[str, Any]) -> None:
-    if not task["attempt"]:
+    if not store.has_open_tab(task):
         return
-    attempt = store.attempt(task["id"], task["attempt"])
-    if attempt["closed_at"]:
-        return
-    store.mark_closing(task)
-    block_id = attempt["block_id"] or rex.find(model.worker_label(task["id"], task["attempt"]))
+    inbox.remove(store.home, task["id"], task["attempt"])
+    block_id = find_tab(store, rex, task)
     if block_id:
         rex.close(block_id)
-    inbox.remove(store.home, task["id"], task["attempt"])
     store.mark_closed(task["id"], task["attempt"])
 
 
@@ -144,7 +143,7 @@ class Engine:
         yield from ((self._reap_verification, row) for row in self.store.unfinished_verifications())
         yield from ((self._recover_launch, task) for task in self._tasks(model.LAUNCHING))
         yield from ((self._follow, task) for task in self._tasks(model.RUNNING, model.ASKING, model.ATTENTION))
-        yield from ((self._close_finished, task) for task in self.store.finished_with_open_tab(self.run_id))
+        yield from ((self._close_leftover_tab, task) for task in self.store.tasks_with_leftover_tab(self.run_id))
         yield self.store.announce_integrations, self.run_id
         yield from ((self._launch, task) for task in self._tasks(model.WAITING))
 
@@ -219,8 +218,6 @@ class Engine:
         observed = self._observe(task) if watched else model.Observation(model.QUIET)
         self._import_reports(task)
         attempt = self.store.attempt(task["id"], task["attempt"])
-        if observed.state == model.GONE and self._is_closing(attempt):
-            return
         report = self.store.pending_report(task)
         deadline = attempt["turn_deadline"]
         decision = model.decide(
@@ -245,9 +242,6 @@ class Engine:
 
     def _last_observed(self, task: Mapping[str, Any]) -> tuple[str, float]:
         return self.observed.get((task["id"], task["attempt"]), ("", 0.0))
-
-    def _is_closing(self, attempt: Mapping[str, Any]) -> bool:
-        return attempt["closing_at"] is not None and self.clock.now() - attempt["closing_at"] < CLOSING_SECONDS
 
     def _is_settled(self, task: Mapping[str, Any], report: Optional[Mapping[str, Any]]) -> bool:
         state, since = self._last_observed(task)
@@ -314,11 +308,11 @@ class Engine:
         else:
             self.store.end_send(task)
 
-    def _close_finished(self, task: Mapping[str, Any]) -> None:
+    def _close_leftover_tab(self, task: Mapping[str, Any]) -> None:
         close_worker(self.store, self.rex, task)
 
     def _launch(self, seen: Mapping[str, Any]) -> None:
-        if self.store.unmet_dependencies(seen) or self.store.folder_holders(seen):
+        if not self.store.can_launch(seen):
             return
         self.rex.sessions()
         try:

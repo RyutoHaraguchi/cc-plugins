@@ -3,7 +3,7 @@ import unittest
 from support import Crash, EngineCase
 
 from rexhlib import engine as engine_module
-from rexhlib import model
+from rexhlib import inbox, model
 from rexhlib.engine import close_worker
 from rexhlib.rexio import RexError, RexNotFound
 
@@ -623,7 +623,7 @@ class SendRecovery(EngineCase):
 
 
 class RetryAndCancel(EngineCase):
-    def fail(self, **options):
+    def failed(self, **options):
         task_id = self.add_task(**options)
         self.drive()
         self.report(task_id, "fail", "DB がない")
@@ -632,24 +632,43 @@ class RetryAndCancel(EngineCase):
         return task_id
 
     def test_retry_starts_a_new_worker_after_the_old_tab_is_closed(self):
-        task_id = self.fail()
-        old = self.tab(task_id)
-        close_worker(self.store, self.rex, self.store.task(task_id))
-        self.assertNotIn(old, self.rex.tabs.values())
+        task_id = self.failed()
         self.store.retry(self.store.task(task_id), "DB を起動した")
+        self.rex.fail_at["close"] = RexError("閉じられない")
+        self.drive()
+        self.assertEqual((self.state(task_id), self.rex.launches, len(self.rex.tabs)), (model.WAITING, 1, 1))
         self.drive()
         self.assertEqual((self.state(task_id), self.store.task(task_id)["attempt"]), (model.RUNNING, 2))
+        self.assertEqual(len(self.rex.tabs), 1)
         self.assertIn("DB を起動した", self.tab(task_id).command[-1])
 
-    def test_a_tab_being_closed_on_purpose_is_not_reported_as_vanished(self):
+    def test_the_folder_is_held_until_the_tab_of_the_finished_worker_is_closed(self):
+        approved, cancelled = self.add_task("approved"), self.add_task("cancelled")
+        last = self.add_task("last")
+        self.drive()
+        self.complete(approved)
+        for task_id, end, following in (
+            (approved, self.store.approve, cancelled),
+            (cancelled, self.store.cancel, last),
+        ):
+            with self.subTest(self.store.task(task_id)["name"]):
+                end(task_id)
+                self.rex.fail_at["close"] = RexError("閉じられない")
+                self.drive()
+                self.assertEqual((self.state(following), len(self.rex.tabs)), (model.WAITING, 1))
+                self.drive()
+                self.assertEqual((self.state(following), len(self.rex.tabs)), (model.RUNNING, 1))
+
+    def test_reports_are_refused_even_when_the_tab_cannot_be_closed(self):
         task_id = self.add_task()
         self.drive()
-        self.work(task_id)
-        close_worker(self.store, self.rex, self.store.task(task_id))
-        self.drive(5)
-        self.assertEqual((self.state(task_id), self.notices()), (model.RUNNING, []))
-        self.drive(30)
-        self.assertEqual(self.state(task_id), (model.ATTENTION, model.EXITED))
+        self.complete(task_id)
+        self.store.approve(task_id)
+        self.rex.fail_at["close"] = RexError("閉じられない")
+        self.drive()
+        self.assertIsNotNone(self.tab(task_id))
+        with self.assertRaises(inbox.Closed):
+            self.report(task_id, "fail", "遅い")
 
     def test_a_tab_never_recorded_is_found_by_label_when_closing(self):
         task_id = self.add_task()

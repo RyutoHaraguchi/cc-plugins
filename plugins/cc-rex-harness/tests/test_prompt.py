@@ -60,6 +60,7 @@ class Build(StoreCase):
             self.store.raise_attention(self.store.task(task_id), model.FAILED, body)
             seen = self.store.task(task_id)
             self.store.retry(seen, prompt.retry_note(seen, ["届かなかった回答"], note))
+            self.close_tab(task_id)
         text = prompt.build(self.store.home, self.store.claim_launch(self.store.task(task_id), None), "")
         for part in ("試行 1", "DB がない", "起動した", "試行 2", "権限がない", "届かなかった回答"):
             self.assertIn(part, text)

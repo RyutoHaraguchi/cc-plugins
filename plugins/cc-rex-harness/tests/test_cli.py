@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import SCRIPTS, EngineCase
+from support import SCRIPTS, Crash, EngineCase
 
 from rexhlib import cli, inbox, model
 
@@ -110,14 +110,64 @@ class Flow(CliCase):
             self.assertIn(part, text)
         self.assertEqual(self.rexh("done", "--task", task_id, "--attempt", "1", "x")[0], 3)
 
-    def test_retry_and_cancel_do_not_go_on_while_the_old_worker_may_be_alive(self):
+    def test_wait_finishes_a_retry_or_cancel_whose_tab_could_not_be_closed(self):
         task_id = self.add()
+        following = self.add(name="following")
         self.wait(self.tell(task_id, "fail"))
-        for command in ("retry", "cancel"):
-            self.rex.fail_at["close"] = cli.RexError("閉じられない")
-            self.assertEqual(self.rexh(command, task_id)[0], 1)
-            self.assertEqual(self.state(task_id), (model.ATTENTION, model.FAILED))
-        self.ok("retry", task_id)
+        for command, claimed in (("retry", model.WAITING), ("cancel", model.CANCELLED)):
+            with self.subTest(command):
+                self.rex.fail_at["close"] = cli.RexError("閉じられない")
+                self.assertEqual(self.ok(command, task_id)["state"], claimed)
+                self.assertIn("閉じられない", self.err)
+                self.assertEqual(len(self.rex.tabs), 1)
+                self.engine.tick()
+                self.assertEqual(len(self.rex.tabs), 1)
+        self.assertEqual((self.state(following), self.store.task(task_id)["attempt"]), (model.RUNNING, 2))
+
+    def test_a_retry_interrupted_around_the_close_ends_with_one_new_worker(self):
+        for attempt, moment in enumerate(("before close", "after close"), start=1):
+            with self.subTest(moment):
+                task_id = self.store.tasks(self.run_id)[0]["id"] if attempt > 1 else self.add()
+                self.engine.tick()
+                self.report(task_id, "fail")
+                self.engine.tick()
+                self.rex.crash_at = moment
+                with self.assertRaises(Crash):
+                    self.rexh("retry", task_id)
+                self.engine = self.start_engine()
+                self.drive(2)
+                self.assertEqual((self.state(task_id), self.store.task(task_id)["attempt"]), (model.RUNNING, attempt + 1))
+                self.assertEqual(len(self.rex.tabs), 1)
+
+    def test_retry_leaves_a_worker_that_went_on_meanwhile(self):
+        task_id = self.add()
+        self.engine.tick()
+        self.tab(task_id).state = model.BLOCKED
+        self.engine.tick()
+        original = cli.prompt.retry_note
+
+        def resume_first(*args):
+            self.work(task_id)
+            return original(*args)
+
+        with mock.patch.object(cli.prompt, "retry_note", resume_first):
+            self.assertEqual(self.rexh("retry", task_id)[0], 3)
+        self.assertEqual((self.state(task_id), len(self.rex.tabs)), (model.RUNNING, 1))
+
+    def test_a_tab_closed_by_a_command_is_not_reported_as_vanished(self):
+        task_id = self.add()
+        self.engine.tick()
+        self.work(task_id)
+        close = self.rex.close
+
+        def close_while_waiting(block_id):
+            self.rex.close = close
+            close(block_id)
+            self.engine.tick()
+
+        self.rex.close = close_while_waiting
+        self.ok("cancel", task_id)
+        self.assertEqual((self.state(task_id), self.notices()), (model.CANCELLED, []))
 
     def test_approval_is_refused_while_the_worker_is_active(self):
         task_id = self.add()
@@ -128,6 +178,7 @@ class Flow(CliCase):
             self.assertEqual(self.state(task_id), model.APPROVAL)
         self.tab(task_id).state = model.QUIET
         self.assertEqual(self.ok("approve", task_id)["state"], model.DONE)
+        self.assertEqual(self.rex.tabs, {})
 
     def test_cancel_closes_the_tab_and_strands_dependents(self):
         first = self.add(name="first")

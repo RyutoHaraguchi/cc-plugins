@@ -135,7 +135,7 @@ class Interruptions(VerifyCase):
         verification_id = self.request("echo $$ > pid; exec sleep 100")
         thread = self.run_aside(verification_id)
         pid = self.pid_from("pid")
-        self.store.cancel(self.store.task(self.store.verification(verification_id)["task_id"]))
+        self.store.cancel(self.store.verification(verification_id)["task_id"])
         thread.join(LIMIT)
         self.assertFalse(is_alive(pid))
         self.assertIsNotNone(self.store.verification(verification_id)["finished_at"])
@@ -148,7 +148,8 @@ class Interruptions(VerifyCase):
         self.store.finish_turn(self.store.task(task_id))
         verification_id = self.store.current_verification(self.store.task(task_id))["id"]
         self.store.claim_verification(verification_id, 1)
-        self.store.cancel(self.store.task(task_id))
+        self.store.cancel(task_id)
+        self.close_tab(task_id)
         self.assertTrue(self.store.folder_holders(self.store.task(following)))
         self.store.finish_verification(verification_id, None)
         self.assertFalse(self.store.folder_holders(self.store.task(following)))
