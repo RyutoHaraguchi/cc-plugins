@@ -15,6 +15,7 @@ from .store import Store
 POLL_SECONDS = 0.2
 TERMINATE_SECONDS = 5.0
 MAX_STARTS = 3
+RUN_WHEN_TOLD = 'read -r go && exec /bin/sh -c "$0" </dev/null'
 
 
 def spawn(home: Path, verification_id: int) -> None:
@@ -142,9 +143,9 @@ class Runner:
         with open(verification["log_path"], "wb") as log:
             try:
                 process = subprocess.Popen(
-                    ["/bin/sh", "-c", task["verify"]],
+                    ["/bin/sh", "-c", RUN_WHEN_TOLD, task["verify"]],
                     cwd=task["workspace"],
-                    stdin=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE,
                     stdout=log,
                     stderr=log,
                     start_new_session=True,
@@ -152,8 +153,13 @@ class Runner:
             except OSError as error:
                 log.write(f"{error}\n".encode())
                 return 127, False
-        self.store.start_verification(self.id, _identity(process.pid))
         try:
+            with process.stdin as gate:
+                command = _identity(process.pid)
+                if command is None:
+                    raise RuntimeError(f"検証のプロセス {process.pid} を ps で確かめられません")
+                self.store.start_verification(self.id, command)
+                gate.write(b"\n")
             return self._watch(process, task)
         finally:
             _stop(process.pid, process)

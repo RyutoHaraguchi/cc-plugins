@@ -9,9 +9,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import SCRIPTS, StoreCase
+from support import SCRIPTS, FakeRex, StoreCase
 
 from rexhlib import verify
+from rexhlib.engine import Engine
 from rexhlib.store import Store
 
 LIMIT = 15
@@ -153,6 +154,60 @@ class Interruptions(VerifyCase):
         self.assertTrue(self.store.folder_holders(self.store.task(following)))
         self.store.finish_verification(verification_id, None)
         self.assertFalse(self.store.folder_holders(self.store.task(following)))
+
+
+class KilledRunner(VerifyCase):
+    KILL = """
+import os, signal, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from rexhlib import verify
+from rexhlib.store import Store
+record = Store.start_verification
+def die(*args):
+    if sys.argv[4] == "after":
+        record(*args)
+    time.sleep(0.3)
+    os.kill(os.getpid(), signal.SIGKILL)
+Store.start_verification = die
+verify.Runner(Store(Path(sys.argv[2])), int(sys.argv[3])).run()
+"""
+
+    def test_nothing_runs_when_the_runner_dies_before_the_command_is_let_go(self):
+        for moment in ("before", "after"):
+            with self.subTest(moment):
+                verification_id = self.request("echo $$ > began; exec sleep 100")
+                argv = [sys.executable, "-c", self.KILL, str(SCRIPTS), str(self.store.home), str(verification_id), moment]
+                self.addCleanup(self.stop_leftover)
+                self.assertEqual(subprocess.run(argv).returncode, -signal.SIGKILL)
+                self.assertFalse((Path(self.repo) / "began").exists())
+                self.assertEqual(self.store.verification(verification_id)["command"] is None, moment == "before")
+                self.store.finish_verification(verification_id, None)
+
+    def stop_leftover(self):
+        began = Path(self.repo) / "began"
+        if began.exists() and is_alive(int(began.read_text())):
+            os.kill(int(began.read_text()), signal.SIGKILL)
+
+    def test_a_command_that_cannot_be_identified_is_not_run(self):
+        verification_id = self.request("touch began; exec sleep 100")
+        with mock.patch.object(verify, "_processes", lambda: []), self.assertRaises(RuntimeError):
+            self.run_here(verification_id)
+        self.assertFalse((Path(self.repo) / "began").exists())
+
+    def test_the_command_is_stopped_before_its_runner_is_replaced(self):
+        engine = Engine(self.store, FakeRex(), self.run_id, spawn=lambda *_: None)
+        verification_id = self.request("echo $$ > began; exec sleep 100")
+        self.addCleanup(self.stop_leftover)
+        verify.spawn(self.store.home, verification_id)
+        pid = self.pid_from("began")
+        os.kill(self.store.verification(verification_id)["pid"], signal.SIGKILL)
+        eventually(lambda: not verify.is_running(self.store.home, verification_id))
+        engine.tick()
+        self.assertIsNone(self.store.verification(verification_id)["pid"])
+        self.store.cancel(self.store.verification(verification_id)["task_id"])
+        engine.tick()
+        eventually(lambda: not is_alive(pid))
 
 
 class Detached(VerifyCase):

@@ -800,12 +800,12 @@ class Store:
     def restart_verification(self, verification_id: int, lost_pid: Optional[int]) -> None:
         with self._write():
             self._db.execute(
-                "UPDATE verifications SET pid = NULL, started_at = NULL, starts = starts + 1, spawned_at = ?"
+                "UPDATE verifications SET pid = NULL, command = NULL, started_at = NULL, starts = starts + 1, spawned_at = ?"
                 " WHERE id = ? AND pid IS ? AND finished_at IS NULL",
                 (self.now(), verification_id, lost_pid),
             )
 
-    def start_verification(self, verification_id: int, command: Optional[str]) -> None:
+    def start_verification(self, verification_id: int, command: str) -> None:
         with self._write():
             self._db.execute(
                 "UPDATE verifications SET started_at = ?, command = ? WHERE id = ?",

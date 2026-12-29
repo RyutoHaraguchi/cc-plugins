@@ -201,6 +201,7 @@ class Engine:
                 task, model.VERIFY_LOST, f"検証のプロセスが {verify.MAX_STARTS} 回、結果を残さずに消えた"
             )
             return
+        self._stop_verification(verification)
         self.store.restart_verification(verification["id"], verification["pid"])
         self.spawn(self.store.home, verification["id"])
 
@@ -216,9 +217,13 @@ class Engine:
     def _reap_verification(self, verification: Mapping[str, Any]) -> None:
         if self.store.verification_wanted(verification["id"]) or self.is_running(self.store.home, verification["id"]):
             return
+        self._stop_verification(verification)
+        self.store.finish_verification(verification["id"], None)
+
+    @staticmethod
+    def _stop_verification(verification: Mapping[str, Any]) -> None:
         if verification["command"]:
             verify.stop_command(verification["command"])
-        self.store.finish_verification(verification["id"], None)
 
     def _recover_launch(self, task: Mapping[str, Any]) -> None:
         label = model.worker_label(task["id"], task["attempt"])
