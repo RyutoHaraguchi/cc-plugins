@@ -67,19 +67,19 @@ class Launch(WorktreeCase):
         git(self.repo, "worktree", "add", "-b", "other", str(self.root / "linked"))
         self.assertEqual(worktree.location(str(self.root / "linked"), "x"), str(self.place("x")))
 
-    def refused_registration(self, run_id, *options):
+    def register(self, run_id, *options):
         base = ["task", "add", "--run", run_id, "--name", "n", "--spec", "s", "--agent", "claude"]
         return self.rexh(*base, *options)[0]
 
     def test_an_existing_branch_is_not_taken_over(self):
         git(self.repo, "branch", "mine")
-        self.assertEqual(self.refused_registration(self.run_id, "--worktree", "mine"), 2)
+        self.assertEqual(self.register(self.run_id, "--worktree", "mine"), 2)
 
     def test_a_branch_belongs_to_the_run_that_registered_it(self):
         self.add("--worktree", "x")
         other_run = self.add_run()
-        self.assertEqual(self.refused_registration(other_run, "--worktree", "x"), 2)
-        self.assertEqual(self.refused_registration(other_run, "--worktree", "x", "--base", "main"), 2)
+        self.assertEqual(self.register(other_run, "--worktree", "x"), 2)
+        self.assertEqual(self.register(other_run, "--worktree", "x", "--base", "main"), 2)
         self.assertEqual(self.store.tasks(other_run), [])
 
     def test_one_branch_has_one_base(self):
@@ -87,7 +87,7 @@ class Launch(WorktreeCase):
         commit(self.repo, "second")
         first = self.add("--read-only")
         self.add("--worktree", "x", "--base", "old", "--after", first)
-        self.assertEqual(self.refused_registration(self.run_id, "--worktree", "x", "--base", "main"), 2)
+        self.assertEqual(self.register(self.run_id, "--worktree", "x", "--base", "main"), 2)
         sharing = self.add("--worktree", "x")
         self.drive()
         self.assertEqual(self.state(sharing), model.RUNNING)

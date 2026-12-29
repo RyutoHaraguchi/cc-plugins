@@ -501,7 +501,7 @@ def _seconds(value: str) -> float:
 
 def _filled(value: str) -> str:
     if not value.strip():
-        raise ValueError(value)
+        raise argparse.ArgumentTypeError("空の値は指定できません")
     return value
 
 

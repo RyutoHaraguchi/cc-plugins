@@ -176,6 +176,39 @@ class RexTabs(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(self.wait()["outcome"], "all_done")
 
+    def test_a_confirmation_after_the_report_is_announced_once(self):
+        script = [
+            *[WORKING, ["sleep", 1.5], ["report", "done", "できた"], ["status", "blocked", "rm を許可?"]],
+            ["read", "received"],
+            *turn(),
+        ]
+        task_id = self.add("late", script, "--verify", "true")
+        self.assertEqual(self.notices(), [(task_id, "blocked")])
+        again = self.wait()
+        self.assertEqual((again["outcome"], again["notices"]), ("stalled", []))
+        Rex().send(self.open_tabs()[0], "y")
+        self.eventually(lambda: (self.repo / "received").exists())
+        time.sleep(0.5)
+        self.assertEqual(self.wait()["outcome"], "all_done")
+
+    def test_work_typed_into_the_tab_during_the_verification_is_verified_too(self):
+        script = [
+            *turn(["report", "done", "できた"]),
+            ["read", "received"],
+            *[WORKING, ["append", "f", "half"], ["sleep", 5], ["append", "f", "rest"], RESTING],
+        ]
+        first = self.add("first", script, "--verify", "sleep 6; cat f >> verified")
+        second = self.add("second", turn(["shell", "cat f > seen"], ["report", "done", "見た"]), "--verify", "true")
+        waiting = self.start_wait()
+        self.eventually(lambda: self.state(first) == model.VERIFYING)
+        Rex().send(self.open_tabs()[0], "ついでに f も書いて")
+        self.eventually(lambda: self.state(first) == model.RUNNING)
+        waiting.wait(90)
+        self.assertEqual([self.state(first), self.state(second)], [model.DONE, model.DONE])
+        for name in ("verified", "seen"):
+            self.assertEqual((self.repo / name).read_text().split(), ["half", "rest"])
+        self.assertEqual([row["exit_code"] for row in self.ok("show", first)["verifications"]], [None, 0])
+
     def start_wait(self):
         process = subprocess.Popen(
             self.command("wait", "--run", self.run_id),

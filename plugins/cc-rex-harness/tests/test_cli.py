@@ -298,7 +298,7 @@ class Registration(CliCase):
             for value in ("", " "):
                 with self.subTest(option=option, value=value):
                     self.assertEqual(self.rexh(*base, *branch, option, value)[0], 2)
-                    self.assertIn(option, self.err)
+                    self.assertIn(f"{option}: 空の値は指定できません", self.err)
         self.assertEqual(self.store.tasks(self.run_id), [])
 
     def test_default_style_is_used_and_can_be_turned_off(self):
