@@ -133,6 +133,10 @@ class Stale(Exception):
     pass
 
 
+class BranchTaken(Exception):
+    pass
+
+
 def default_home() -> Path:
     configured = os.environ.get("REXH_HOME")
     return Path(os.path.abspath(configured)) if configured else Path.home() / ".local" / "state" / "rexh"
@@ -227,7 +231,7 @@ class Store:
 
     def dependents(self, task_id: str) -> list[sqlite3.Row]:
         return self._all(
-            "SELECT tasks.*, deps.integrated_at FROM deps JOIN tasks ON tasks.id = deps.task_id"
+            "SELECT tasks.*, deps.integrated_at, deps.announced_at FROM deps JOIN tasks ON tasks.id = deps.task_id"
             " WHERE deps.depends_on = ? ORDER BY tasks.rowid",
             task_id,
         )
@@ -318,6 +322,15 @@ class Store:
                     raise NotFound(f"task {dependency_id} は run {run_id} にありません")
                 if dependency["state"] == model.CANCELLED:
                     raise Conflict(f"task {dependency_id} は取り消し済みなので、依存先にできません")
+            owner = self.worktree_owner(workspace) if branch else None
+            if owner:
+                if owner["run_id"] != run_id:
+                    raise BranchTaken(
+                        f"branch {branch} は run {owner['run_id']} の {owner['id']} が登録しています。別の名前にしてください"
+                    )
+                if base and base != owner["base"]:
+                    raise BranchTaken(f"branch {branch} は {owner['id']} が別の起点で登録しています")
+                base = owner["base"]
             self._insert(
                 "tasks",
                 id=task_id,
@@ -340,6 +353,11 @@ class Store:
             for dependency_id in dict.fromkeys(after):
                 self._insert("deps", task_id=task_id, depends_on=dependency_id)
         return task_id
+
+    def worktree_owner(self, workspace: str) -> Optional[sqlite3.Row]:
+        return self._one(
+            "SELECT * FROM tasks WHERE workspace = ? AND branch IS NOT NULL ORDER BY rowid LIMIT 1", workspace
+        )
 
     def _move(self, task_id: str, target: str, reason: Optional[str] = None, detail: Optional[str] = None) -> None:
         model.check_transition(self.task(task_id)["state"], target)
@@ -388,14 +406,19 @@ class Store:
         return [
             dependency
             for dependency in self.dependencies(task["id"])
-            if dependency["state"] != model.DONE or self._needs_integration(task, dependency)
+            if dependency["state"] != model.DONE
+            or (dependency["integrated_at"] is None and self._needs_integration(task, dependency))
         ]
 
-    @staticmethod
-    def _needs_integration(task: Mapping[str, Any], dependency: Mapping[str, Any]) -> bool:
-        may_hold_changes = dependency["edits"] or dependency["branch"]
-        elsewhere = dependency["workspace"] != task["workspace"]
-        return bool(may_hold_changes and elsewhere and dependency["integrated_at"] is None)
+    def _needs_integration(self, task: Mapping[str, Any], dependency: Mapping[str, Any]) -> bool:
+        if dependency["workspace"] == task["workspace"]:
+            return False
+        editors = self._all(
+            "SELECT workspace FROM tasks WHERE run_id = ? AND id != ? AND edits = 1 AND attempt > 0",
+            task["run_id"],
+            task["id"],
+        )
+        return any(model.folders_overlap(editor["workspace"], dependency["workspace"]) for editor in editors)
 
     def folder_holders(self, task: Mapping[str, Any]) -> list[sqlite3.Row]:
         if not task["edits"]:
@@ -693,31 +716,28 @@ class Store:
                 )
             return targets
 
-    def announce_integrations(self, run_id: str) -> None:
+    def unannounced_dependents(self, task: Mapping[str, Any]) -> list[sqlite3.Row]:
+        return [
+            row
+            for row in self.dependents(task["id"])
+            if row["state"] == model.WAITING
+            and row["integrated_at"] is None
+            and row["announced_at"] is None
+            and self._needs_integration(row, task)
+        ]
+
+    def announce_integration(self, task: Mapping[str, Any], dependents: Sequence[Mapping[str, Any]]) -> None:
+        if not dependents:
+            return
+        source = f"branch {task['branch']}（{task['workspace']}）" if task["branch"] else task["workspace"]
+        places = "\n".join(f"- {row['id']}（{row['name']}）: {row['workspace']}" for row in dependents)
         with self._write():
-            for task in self.tasks(run_id, model.DONE):
-                waiting = self._all(
-                    "SELECT tasks.id, tasks.name, tasks.workspace, deps.integrated_at"
-                    " FROM deps JOIN tasks ON tasks.id = deps.task_id"
-                    " WHERE deps.depends_on = ? AND deps.announced_at IS NULL"
-                    " AND tasks.state = 'waiting' ORDER BY tasks.rowid",
-                    task["id"],
+            self._notify(task, model.INTEGRATE, f"{source} の変更を、次の後続の作業場所へ取り込む\n{places}")
+            for row in dependents:
+                self._db.execute(
+                    "UPDATE deps SET announced_at = ? WHERE task_id = ? AND depends_on = ?",
+                    (self.now(), row["id"], task["id"]),
                 )
-                pending = [
-                    row
-                    for row in waiting
-                    if self._needs_integration(row, {**dict(task), "integrated_at": row["integrated_at"]})
-                ]
-                if not pending:
-                    continue
-                names = "、".join(f"{row['id']}（{row['name']}）" for row in pending)
-                source = f"branch {task['branch']}（{task['workspace']}）" if task["branch"] else task["workspace"]
-                self._notify(task, model.INTEGRATE, f"{source} の変更を、後続の作業場所へ取り込む。後続: {names}")
-                for row in pending:
-                    self._db.execute(
-                        "UPDATE deps SET announced_at = ? WHERE task_id = ? AND depends_on = ?",
-                        (self.now(), row["id"], task["id"]),
-                    )
 
     def undelivered_notices(self, run_id: str) -> list[sqlite3.Row]:
         return self._all(

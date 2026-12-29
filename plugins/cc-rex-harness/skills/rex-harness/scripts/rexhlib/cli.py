@@ -11,7 +11,7 @@ from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from . import engine, inbox, model, prompt, verify, worktree
 from .rexio import Rex, RexError
-from .store import Conflict, NotFound, Stale, Store, default_home
+from .store import BranchTaken, Conflict, NotFound, Stale, Store, default_home
 
 EXIT_FAILURE = 1
 EXIT_USAGE = 2
@@ -157,13 +157,10 @@ def _run_list(ctx: Context, args: argparse.Namespace) -> None:
 
 def _worktree_path(ctx: Context, run: Mapping[str, Any], args: argparse.Namespace) -> str:
     path = worktree.location(run["cwd"], args.worktree)
-    sharing = [task for task in ctx.store.tasks(run["id"]) if task["branch"] == args.worktree]
-    if not sharing and worktree.branch_exists(run["cwd"], args.worktree):
+    if not ctx.store.worktree_owner(path) and worktree.branch_exists(run["cwd"], args.worktree):
         raise UsageError(
             f"branch {args.worktree} は既にあります。別の名前にするか、作成済みの worktree を --workspace で指定してください"
         )
-    if sharing and args.base and args.base != sharing[0]["base"]:
-        raise UsageError(f"branch {args.worktree} は {sharing[0]['id']} が別の起点で登録しています")
     return path
 
 
@@ -456,7 +453,8 @@ def _worktree_remove(ctx: Context, args: argparse.Namespace) -> None:
         raise UsageError(f"task {task['id']} に専用の worktree はありません")
     users = ctx.store.folder_users(task["workspace"])
     if users:
-        raise Conflict("worktree を使うタスクが残っています: " + "、".join(f"{row['id']}（{row['name']}）" for row in users))
+        names = "、".join(f"{row['id']}（{row['name']}、{model.STATE_LABELS[row['state']]}）" for row in users)
+        raise Conflict(f"worktree を使うタスクが残っています: {names}。完了か取り消しのタスクは、wait がタブを閉じると外れます")
     worktree.remove(ctx.store.run(task["run_id"])["cwd"], task["workspace"], task["branch"])
     ctx.show(
         {"task": task["id"], "removed": task["workspace"], "branch": task["branch"]},
@@ -602,7 +600,7 @@ def main(argv: Optional[Sequence[str]] = None, rex: Any = None, clock: Any = eng
         return args.action(Context(store, rex or Rex(), clock, args.json), args) or 0
     except (Conflict, worktree.Refused) as error:
         return _fail(error, EXIT_CONFLICT)
-    except (UsageError, NotFound, prompt.StyleError, worktree.WorktreeError) as error:
+    except (UsageError, NotFound, BranchTaken, prompt.StyleError, worktree.WorktreeError) as error:
         return _fail(error, EXIT_USAGE)
     except Stale as error:
         return _fail(f"task {error} の状態が変わりました。status を見てやり直してください", EXIT_CONFLICT)

@@ -140,6 +140,7 @@ class Dependencies(StoreCase):
         self.import_report(task_id)
         self.store.finish_turn(self.store.task(task_id))
         self.store.approve(task_id)
+        self.close_tab(task_id)
 
     def unmet(self, task_id):
         return [row["id"] for row in self.store.unmet_dependencies(self.store.task(task_id))]
@@ -151,16 +152,44 @@ class Dependencies(StoreCase):
         self.finish(first)
         self.assertEqual(self.unmet(second), [])
 
+    def announce(self):
+        for task in self.store.tasks(self.run_id, model.DONE):
+            self.store.announce_integration(task, self.store.unannounced_dependents(task))
+
+    def integrations(self):
+        return [notice for notice in self.notices() if notice[1] == model.INTEGRATE]
+
     def test_a_reader_elsewhere_needs_no_integration(self):
         reader = self.add_task("reader", workspace=str(self.root / "a"), edits=False)
         in_worktree = self.add_task("review", workspace=str(self.root / "b"), edits=False, branch="feat/b")
         follow = self.add_task("follow", after=[reader, in_worktree])
         self.finish(reader)
         self.finish(in_worktree)
-        self.assertEqual(self.unmet(follow), [in_worktree])
-        self.store.announce_integrations(self.run_id)
-        self.assertNotIn((reader, "integrate"), self.notices())
-        self.assertIn((in_worktree, "integrate"), self.notices())
+        self.announce()
+        self.assertEqual((self.unmet(follow), self.integrations()), ([], []))
+
+    def test_a_reader_of_a_folder_edited_in_this_run_needs_integration(self):
+        for name, place in (("same", "a"), ("nested", "b/sub")):
+            with self.subTest(name):
+                editor = self.add_task("editor", workspace=str(self.root / place[0]))
+                review = self.add_task("review", workspace=str(self.root / place), edits=False)
+                fix = self.add_task("fix", after=[review])
+                self.finish(editor)
+                self.finish(review)
+                self.announce()
+                self.assertEqual(self.unmet(fix), [review])
+                self.assertEqual(self.integrations()[-1], (review, model.INTEGRATE))
+                self.store.integrate(review)
+                self.assertEqual(self.unmet(fix), [])
+
+    def test_a_reader_needs_no_integration_for_edits_that_never_began_or_belong_to_another_run(self):
+        foreign = self.add_task("foreign", run_id=self.add_run())
+        self.finish(foreign)
+        research = self.add_task("research", edits=False)
+        part = self.add_task("part", workspace=str(self.root / "a"), after=[research])
+        self.add_task("merge", after=[part])
+        self.finish(research)
+        self.assertEqual(self.unmet(part), [])
 
     def test_fan_in_waits_for_every_integration(self):
         parts = [self.add_task(name, workspace=str(self.root / name)) for name in ("a", "b")]
@@ -199,11 +228,11 @@ class Dependencies(StoreCase):
         self.add_task("left", after=[part])
         self.finish(part)
         self.store.mark_delivered([row["id"] for row in self.store.undelivered_notices(self.run_id)])
-        self.store.announce_integrations(self.run_id)
-        self.store.announce_integrations(self.run_id)
+        self.announce()
+        self.announce()
         self.assertEqual(self.notices(), [(part, "integrate")])
         self.add_task("late", after=[part])
-        self.store.announce_integrations(self.run_id)
+        self.announce()
         self.assertEqual(self.notices(), [(part, "integrate"), (part, "integrate")])
 
     def test_dependencies_must_be_live_tasks_of_the_same_run(self):

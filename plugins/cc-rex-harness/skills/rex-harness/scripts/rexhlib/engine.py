@@ -157,7 +157,7 @@ class Engine:
         yield from ((self._recover_launch, task) for task in self._tasks(model.LAUNCHING))
         yield from ((self._follow, task) for task in self._tasks(model.RUNNING, model.ASKING, model.ATTENTION))
         yield from ((self._close_leftover_tab, task) for task in self.store.tasks_with_leftover_tab(self.run_id))
-        yield self.store.announce_integrations, self.run_id
+        yield from ((self._announce_integration, task) for task in self._tasks(model.DONE))
         yield from ((self._launch, task) for task in self._tasks(model.WAITING))
         yield self._watch_other_runs, self._tasks(model.WAITING)
 
@@ -333,6 +333,26 @@ class Engine:
     def _close_leftover_tab(self, task: Mapping[str, Any]) -> None:
         close_worker(self.store, self.rex, task)
 
+    def _announce_integration(self, task: Mapping[str, Any]) -> None:
+        ready = []
+        for dependent in self.store.unannounced_dependents(task):
+            try:
+                self._prepare_workspace(dependent)
+                ready.append(dependent)
+            except (worktree.WorktreeError, OSError) as error:
+                self.store.raise_attention(dependent, model.LAUNCH_FAILED, str(error))
+        self.store.announce_integration(task, ready)
+
+    def _prepare_workspace(self, task: Mapping[str, Any]) -> None:
+        registered = task["workspace"]
+        if task["branch"]:
+            worktree.ensure(self.store.run(self.run_id)["cwd"], registered, task["branch"], task["base"])
+        elif not os.path.isdir(registered):
+            raise worktree.WorktreeError(f"作業フォルダ {registered} がない")
+        actual = worktree.canonical(registered)
+        if actual != registered:
+            raise worktree.WorktreeError(f"作業フォルダ {registered} が、登録した後に {actual} を指すように変わった")
+
     def _launch(self, seen: Mapping[str, Any]) -> None:
         if not self.store.can_launch(seen):
             return
@@ -357,10 +377,7 @@ class Engine:
 
     def _open_worker(self, task: Mapping[str, Any], label: str, style: str) -> str:
         run = self.store.run(self.run_id)
-        if task["branch"]:
-            worktree.ensure(run["cwd"], task["workspace"], task["branch"], task["base"])
-        elif not os.path.isdir(task["workspace"]):
-            raise worktree.WorktreeError(f"作業フォルダ {task['workspace']} がない")
+        self._prepare_workspace(task)
         text = prompt.build(self.store.home, task, style, self.store.dependency_results(task["id"]))
         (self.store.home / "prompts" / f"{task['id']}-{task['attempt']}.md").write_text(text, encoding="utf-8")
         reports = inbox.create(self.store.home, task["id"], task["attempt"])

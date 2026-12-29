@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 import test_cli
-from support import Crash
+from support import Crash, RexError
 
 from rexhlib import model, worktree
 
@@ -67,12 +67,56 @@ class Launch(WorktreeCase):
         git(self.repo, "worktree", "add", "-b", "other", str(self.root / "linked"))
         self.assertEqual(worktree.location(str(self.root / "linked"), "x"), str(self.place("x")))
 
+    def refused_registration(self, run_id, *options):
+        base = ["task", "add", "--run", run_id, "--name", "n", "--spec", "s", "--agent", "claude"]
+        return self.rexh(*base, *options)[0]
+
     def test_an_existing_branch_is_not_taken_over(self):
         git(self.repo, "branch", "mine")
-        code, _ = self.rexh(
-            "task", "add", "--run", self.run_id, "--name", "n", "--spec", "s", "--agent", "claude", "--worktree", "mine"
-        )
-        self.assertEqual(code, 2)
+        self.assertEqual(self.refused_registration(self.run_id, "--worktree", "mine"), 2)
+
+    def test_a_branch_belongs_to_the_run_that_registered_it(self):
+        self.add("--worktree", "x")
+        other_run = self.add_run()
+        self.assertEqual(self.refused_registration(other_run, "--worktree", "x"), 2)
+        self.assertEqual(self.refused_registration(other_run, "--worktree", "x", "--base", "main"), 2)
+        self.assertEqual(self.store.tasks(other_run), [])
+
+    def test_one_branch_has_one_base(self):
+        git(self.repo, "tag", "old")
+        commit(self.repo, "second")
+        first = self.add("--read-only")
+        self.add("--worktree", "x", "--base", "old", "--after", first)
+        self.assertEqual(self.refused_registration(self.run_id, "--worktree", "x", "--base", "main"), 2)
+        sharing = self.add("--worktree", "x")
+        self.drive()
+        self.assertEqual(self.state(sharing), model.RUNNING)
+        self.assertFalse((self.place("x") / "second").exists())
+
+    def test_a_folder_that_became_a_link_is_not_used(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        editor = self.add(name="editor")
+        moved = self.add("--workspace", str(elsewhere), name="moved")
+        elsewhere.rmdir()
+        elsewhere.symlink_to(self.repo)
+        self.drive()
+        self.assertEqual((self.state(editor), self.rex.launches), (model.RUNNING, 1))
+        self.assertEqual(self.state(moved), (model.ATTENTION, model.LAUNCH_FAILED))
+        self.assertIn(self.repo, self.store.task(moved)["detail"])
+        elsewhere.unlink()
+        elsewhere.mkdir()
+        self.ok("retry", moved)
+        self.drive()
+        self.assertEqual(self.state(moved), model.RUNNING)
+
+    def test_worktrees_may_live_behind_a_link(self):
+        (self.root / "disk").mkdir()
+        (self.root / "repo.rexh").symlink_to(self.root / "disk")
+        task_id = self.add("--worktree", "x")
+        self.drive()
+        self.assertEqual(self.state(task_id), model.RUNNING)
+        self.assertEqual(self.tab(task_id).cwd, str(self.root / "disk" / "x"))
 
     def test_tasks_on_one_branch_share_the_worktree_without_integration(self):
         first = self.add("--worktree", "x", name="first")
@@ -138,12 +182,45 @@ class Integration(WorktreeCase):
         commit(self.place("x"), "work")
         self.finish(part)
         self.assertEqual(self.state(follow), model.WAITING)
-        self.assertIn("integrate", [notice["kind"] for notice in self.wait()["notices"]])
-        git(self.repo, "merge", "x")
+        notice = next(notice for notice in self.wait()["notices"] if notice["kind"] == model.INTEGRATE)
+        self.assertIn(str(self.place("y")), notice["body"])
+        git(self.place("y"), "merge", "x")
         self.assertEqual(self.ok("integrated", part, "--into", follow)["into"], [follow])
         self.drive()
         self.assertEqual(self.state(follow), model.RUNNING)
         self.assertTrue((self.place("y") / "work").exists())
+
+    def test_a_later_dependency_is_merged_into_the_same_worktree(self):
+        parts = [self.add("--worktree", name, name=name) for name in ("a", "b")]
+        merge = self.add("--worktree", "y", "--after", parts[0], "--after", parts[1], name="merge")
+        self.drive()
+        for part, name in zip(parts, ("a", "b")):
+            commit(self.place(name), f"work-{name}")
+            self.complete(part)
+            self.ok("approve", part)
+            self.drive()
+            git(self.place("y"), "merge", "--no-edit", name)
+            self.ok("integrated", part)
+        self.drive()
+        self.assertEqual(self.state(merge), model.RUNNING)
+        self.assertTrue(all((self.place("y") / f"work-{name}").exists() for name in ("a", "b")))
+
+    def test_a_worktree_that_cannot_be_made_stops_only_that_dependent(self):
+        part = self.add("--worktree", "x", name="part")
+        broken = self.add("--worktree", "y", "--base", "missing", "--after", part, name="broken")
+        shared = self.add("--after", part, name="shared")
+        self.drive()
+        self.finish(part)
+        self.assertEqual(self.state(broken), (model.ATTENTION, model.LAUNCH_FAILED))
+        notices = {notice["kind"]: notice for notice in self.wait()["notices"]}
+        self.assertIn(shared, notices[model.INTEGRATE]["body"])
+        self.assertNotIn(broken, notices[model.INTEGRATE]["body"])
+        git(self.repo, "tag", "missing")
+        self.ok("retry", broken)
+        self.drive()
+        self.assertEqual(self.state(broken), model.WAITING)
+        self.assertTrue(self.place("y").exists())
+        self.assertEqual([notice[1] for notice in self.deliver()], [model.INTEGRATE])
 
 
 class Removal(WorktreeCase):
@@ -159,6 +236,34 @@ class Removal(WorktreeCase):
     def test_refused_while_a_task_still_uses_it(self):
         self.assertEqual(self.remove(), 3)
         self.assertTrue(self.path.exists())
+
+    def test_refused_while_an_unfinished_task_uses_a_folder_inside(self):
+        (self.path / "sub").mkdir()
+        self.finish(self.task_id)
+        inside = self.add("--workspace", str(self.path / "sub"), run=self.add_run())
+        self.assertEqual(self.remove(), 3)
+        self.ok("cancel", inside)
+        self.assertEqual(self.remove(), 0)
+
+    def test_refused_while_the_tab_of_the_finished_worker_is_open(self):
+        self.complete(self.task_id)
+        self.rex.fail_at["close"] = RexError("閉じられない")
+        self.ok("approve", self.task_id)
+        self.assertEqual(self.remove(), 3)
+        self.drive()
+        self.assertEqual(self.remove(), 0)
+
+    def test_refused_with_changes_that_git_is_told_not_to_look_at(self):
+        self.finish(self.task_id)
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag):
+                git(self.path, "update-index", f"--{flag}", "first")
+                (self.path / "first").write_text("変更")
+                self.assertEqual(self.remove(), 3)
+                self.assertEqual((self.path / "first").read_text(), "変更")
+                git(self.path, "update-index", f"--no-{flag}", "first")
+                git(self.path, "checkout", "first")
+        self.assertEqual(self.remove(), 0)
 
     def test_refused_with_uncommitted_or_untracked_changes(self):
         self.finish(self.task_id)

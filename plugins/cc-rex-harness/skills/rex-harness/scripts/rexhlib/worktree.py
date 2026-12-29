@@ -63,7 +63,7 @@ def location(cwd: str, branch: str) -> str:
         repository = os.path.dirname(common)
     else:
         repository = canonical(_git(cwd, "rev-parse", "--show-toplevel"))
-    return os.path.join(f"{repository}.rexh", branch)
+    return canonical(os.path.join(f"{repository}.rexh", branch))
 
 
 def branch_exists(cwd: str, branch: str) -> bool:
@@ -100,6 +100,9 @@ def remove(cwd: str, path: str, branch: str) -> None:
         _check_reusable(cwd, path, branch)
         if _git(path, "status", "--porcelain", "--untracked-files=all"):
             raise Refused(f"{path} に commit していない変更があります")
+        tracked = _git(path, "ls-files", "-v").splitlines()
+        if any(line[0] == "S" or line[0].islower() for line in tracked):
+            raise Refused(f"{path} に、git が変更を調べないファイルがあります（assume-unchanged か skip-worktree）")
         if not _succeeds(cwd, "merge-base", "--is-ancestor", f"refs/heads/{branch}", "HEAD"):
             raise Refused(f"branch {branch} の commit が {cwd} の HEAD に含まれていません")
         _git(cwd, "worktree", "remove", path)
