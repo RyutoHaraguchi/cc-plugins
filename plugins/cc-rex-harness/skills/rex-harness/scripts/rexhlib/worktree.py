@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import fcntl
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
+
+
+LISTED_FILES = 10
 
 
 class WorktreeError(Exception):
@@ -16,7 +20,7 @@ class Refused(WorktreeError):
     pass
 
 
-def _git(cwd: str, *args: str) -> str:
+def _git(cwd: str, *args: str, held: Sequence[int] = ()) -> str:
     try:
         result = subprocess.run(
             ["git", "-C", cwd, *args],
@@ -25,6 +29,7 @@ def _git(cwd: str, *args: str) -> str:
             encoding="utf-8",
             errors="replace",
             env={**os.environ, "LC_ALL": "C"},
+            pass_fds=held,
         )
     except OSError as error:
         raise WorktreeError(f"git を実行できません: {error}")
@@ -74,13 +79,32 @@ def ensure(cwd: str, path: str, branch: str, base: Optional[str]) -> None:
     if os.path.lexists(path):
         _check_reusable(cwd, path, branch)
         return
-    if f"worktree {path}" in _git(cwd, "worktree", "list", "--porcelain").splitlines():
-        _git(cwd, "worktree", "remove", path)
+    _clear_discarded(cwd, path)
+    _forget_missing(cwd, path)
     if branch_exists(cwd, branch):
         _git(cwd, "worktree", "add", path, branch)
     else:
         start = _git(cwd, "rev-parse", "--verify", "--end-of-options", f"{base or 'HEAD'}^{{commit}}")
         _git(cwd, "worktree", "add", "--no-track", "-b", branch, path, start)
+
+
+def _forget_missing(cwd: str, path: str) -> None:
+    if f"worktree {path}" in _git(cwd, "worktree", "list", "--porcelain").splitlines():
+        _git(cwd, "worktree", "remove", path)
+
+
+def _discarded(path: str) -> str:
+    return os.path.join(os.path.dirname(path), f".removed-{os.path.basename(path)}")
+
+
+def _clear_discarded(cwd: str, path: str) -> None:
+    discarded = _discarded(path)
+    if os.path.lexists(discarded):
+        try:
+            shutil.rmtree(discarded)
+        except OSError as error:
+            raise WorktreeError(f"片付け中の {discarded} を消し切れません: {error}")
+    _forget_missing(cwd, discarded)
 
 
 def _check_reusable(cwd: str, path: str, branch: str) -> None:
@@ -93,22 +117,47 @@ def _check_reusable(cwd: str, path: str, branch: str) -> None:
         raise WorktreeError(f"{path} で branch {branch} が checkout されていない")
 
 
-def remove(cwd: str, path: str, branch: str) -> None:
-    if not os.path.isdir(path):
+def remove(cwd: str, path: str, branch: str, discard_ignored: bool, lock: int) -> None:
+    if os.path.isdir(path):
+        try:
+            _check_removable(cwd, path, branch)
+            if not discard_ignored:
+                _check_ignored(path)
+            _clear_discarded(cwd, path)
+            _git(cwd, "worktree", "move", path, _discarded(path), held=[lock])
+        except WorktreeError as error:
+            raise Refused(f"worktree を消しません: {error}")
+    elif not os.path.lexists(_discarded(path)):
         raise Refused(f"{path} はもうありません")
-    try:
-        _check_reusable(cwd, path, branch)
-        if _git(path, "status", "--porcelain", "--untracked-files=all"):
-            raise Refused(f"{path} に commit していない変更があります")
-        tracked = _git(path, "ls-files", "-v").splitlines()
-        if any(line[0] == "S" or line[0].islower() for line in tracked):
-            raise Refused(f"{path} に、git が変更を調べないファイルがあります（assume-unchanged か skip-worktree）")
-        if not _succeeds(cwd, "merge-base", "--is-ancestor", f"refs/heads/{branch}", "HEAD"):
-            raise Refused(f"branch {branch} の commit が {cwd} の HEAD に含まれていません")
-        _git(cwd, "worktree", "remove", path)
-    except WorktreeError as error:
-        raise Refused(f"worktree を消しません: {error}")
+    _clear_discarded(cwd, path)
     _remove_empty_parents(path)
+
+
+def _check_removable(cwd: str, path: str, branch: str) -> None:
+    _check_reusable(cwd, path, branch)
+    if _git(path, "status", "--porcelain", "--untracked-files=all"):
+        raise Refused(f"{path} に commit していない変更があります")
+    tracked = _git(path, "ls-files", "-v").splitlines()
+    if any(line[0] == "S" or line[0].islower() for line in tracked):
+        raise Refused(f"{path} に、git が変更を調べないファイルがあります（assume-unchanged か skip-worktree）")
+    if not _succeeds(cwd, "merge-base", "--is-ancestor", f"refs/heads/{branch}", "HEAD"):
+        raise Refused(f"branch {branch} の commit が {cwd} の HEAD に含まれていません")
+
+
+def _check_ignored(path: str) -> None:
+    status = _git(
+        path, "-c", "core.quotePath=false", "status", "--porcelain", "--ignored", "--untracked-files=normal"
+    )
+    ignored = [line[3:] for line in status.splitlines()]
+    if not ignored:
+        return
+    names = [f"  {name}" for name in ignored[:LISTED_FILES]]
+    if len(ignored) > LISTED_FILES:
+        names.append(f"  ほか {len(ignored) - LISTED_FILES} 件")
+    raise Refused(
+        f"{path} に、git が無視しているファイルがあります。中身を確かめ、消してよければ --discard-ignored を付けてください\n"
+        + "\n".join(names)
+    )
 
 
 def _remove_empty_parents(path: str) -> None:

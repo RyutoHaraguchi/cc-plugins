@@ -1,12 +1,17 @@
+import os
 import shutil
+import signal
 import subprocess
+import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import test_cli
-from support import Crash, RexError
+from support import Crash, RexError, eventually
 
 from rexhlib import model, worktree
+from rexhlib.store import Store
 
 
 def git(folder, *args):
@@ -254,8 +259,12 @@ class Removal(WorktreeCase):
         self.drive()
         self.path = self.place("feat/x")
 
-    def remove(self):
-        return self.rexh("worktree", "rm", self.task_id)[0]
+    def remove(self, *options):
+        return self.rexh("worktree", "rm", self.task_id, *options)[0]
+
+    def register(self, *place):
+        base = ["task", "add", "--run", self.run_id, "--name", "next", "--spec", "s", "--agent", "claude"]
+        return self.rexh(*base, *place)[0]
 
     def test_refused_while_a_task_still_uses_it(self):
         self.assertEqual(self.remove(), 3)
@@ -276,6 +285,133 @@ class Removal(WorktreeCase):
         self.assertEqual(self.remove(), 3)
         self.drive()
         self.assertEqual(self.remove(), 0)
+
+    def test_a_task_registered_during_the_removal_never_loses_its_folder(self):
+        self.finish(self.task_id)
+        original, registered = worktree.remove, []
+
+        def register_first(*args):
+            for place in (["--worktree", "feat/x"], ["--workspace", str(self.path)]):
+                registered.append(self.register(*place))
+            self.drive()
+            original(*args)
+
+        with mock.patch.object(worktree, "remove", register_first):
+            self.assertEqual(self.remove(), 0)
+        self.assertEqual((registered, self.store.tasks(self.run_id, model.RUNNING)), ([3, 3], []))
+        following = self.add("--worktree", "feat/x")
+        self.drive()
+        self.assertEqual((self.state(following), (self.path / "first").exists()), (model.RUNNING, True))
+
+    def test_a_removal_during_the_registration_is_refused(self):
+        self.finish(self.task_id)
+        original, removed = Store.add_task, []
+
+        def remove_first(store, *args, **options):
+            removed.append(self.remove())
+            return original(store, *args, **options)
+
+        with mock.patch.object(Store, "add_task", remove_first):
+            following = self.add("--workspace", str(self.path))
+        self.drive()
+        self.assertEqual((removed, self.state(following), self.path.exists()), ([3], model.RUNNING, True))
+
+    def die_while_deleting(self):
+        def delete_a_part(path, *args, **options):
+            os.unlink(Path(path) / "first")
+            raise Crash
+
+        self.finish(self.task_id)
+        with mock.patch.object(shutil, "rmtree", delete_a_part), self.assertRaises(Crash):
+            self.remove()
+        self.assertFalse(self.path.exists())
+
+    def test_a_removal_that_died_halfway_does_not_spoil_the_next_worker(self):
+        self.die_while_deleting()
+        following = self.add("--worktree", "feat/x")
+        self.drive()
+        self.assertEqual(self.state(following), model.RUNNING)
+        self.assertEqual(git(self.path, "status", "--porcelain"), "")
+        self.assertEqual(os.listdir(self.path.parent), ["x"])
+
+    def test_a_removal_that_died_halfway_is_finished_by_the_next_one(self):
+        self.die_while_deleting()
+        self.assertEqual(self.remove(), 0)
+        self.assertFalse((self.root / "repo.rexh").exists())
+        self.assertNotIn("repo.rexh", git(self.repo, "worktree", "list"))
+        self.assertEqual(self.remove(), 3)
+
+    def test_nothing_is_registered_while_git_outlives_a_killed_removal(self):
+        self.finish(self.task_id)
+        tools = self.root / "tools"
+        tools.mkdir()
+        begun, go_on = self.root / "begun", self.root / "go-on"
+        (tools / "git").write_text(
+            "#!/bin/sh\n"
+            f"case \"$*\" in *'worktree move'*|*'worktree remove'*) touch '{begun}'\n"
+            f"while [ -e '{begun}' ] && [ ! -e '{go_on}' ]; do sleep 0.02; done;; esac\n"
+            f"exec '{shutil.which('git')}' \"$@\"\n"
+        )
+        (tools / "git").chmod(0o755)
+        removal = subprocess.Popen(
+            [sys.executable, test_cli.REXH, "worktree", "rm", self.task_id],
+            env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"},
+        )
+        eventually(begun.exists)
+        removal.send_signal(signal.SIGKILL)
+        removal.wait()
+        self.assertEqual(self.register("--worktree", "feat/x"), 3)
+        go_on.touch()
+        eventually(lambda: self.register("--worktree", "feat/x") == 0)
+        self.drive()
+        self.assertEqual(git(self.path, "status", "--porcelain"), "")
+
+    def ignore_everything_local(self):
+        commit(self.path, ".gitignore", "local.env\nnode_modules/\n*.tmp\n")
+        self.finish(self.task_id)
+        git(self.repo, "merge", "feat/x")
+        (self.path / "local.env").write_text("設定")
+        (self.path / "node_modules" / "a").mkdir(parents=True)
+        (self.path / "node_modules" / "a" / "index.js").write_text("x")
+
+    def test_refused_with_ignored_files_which_are_listed(self):
+        self.ignore_everything_local()
+        (self.path / "メモ.tmp").write_text("x")
+        self.assertEqual(self.remove(), 3)
+        self.assertEqual((self.path / "local.env").read_text(), "設定")
+        for part in ("local.env", "node_modules/", "メモ.tmp", "--discard-ignored"):
+            self.assertIn(part, self.err)
+        self.assertNotIn("index.js", self.err)
+        self.assertEqual(self.remove("--discard-ignored"), 0)
+        self.assertFalse(self.path.exists())
+
+    def test_a_long_list_of_ignored_files_is_cut(self):
+        self.ignore_everything_local()
+        for number in range(30):
+            (self.path / f"{number:02}.tmp").write_text("x")
+        self.assertEqual(self.remove(), 3)
+        self.assertEqual(self.err.count(".tmp"), 10)
+        self.assertIn("ほか 22 件", self.err)
+
+    def test_discarding_ignored_files_leaves_the_other_refusals(self):
+        self.ignore_everything_local()
+        (self.path / "new").write_text("x")
+        self.assertEqual(self.remove("--discard-ignored"), 3)
+        (self.path / "new").unlink()
+        git(self.path, "update-index", "--assume-unchanged", "first")
+        self.assertEqual(self.remove("--discard-ignored"), 3)
+        git(self.path, "update-index", "--no-assume-unchanged", "first")
+        commit(self.path, "unmerged")
+        self.assertEqual(self.remove("--discard-ignored"), 3)
+        git(self.repo, "merge", "feat/x")
+        git(self.repo, "worktree", "lock", str(self.path))
+        self.assertEqual(self.remove("--discard-ignored"), 3)
+        git(self.repo, "worktree", "unlock", str(self.path))
+        inside = self.add("--workspace", str(self.path), run=self.add_run())
+        self.assertEqual(self.remove("--discard-ignored"), 3)
+        self.assertTrue((self.path / "local.env").exists())
+        self.ok("cancel", inside)
+        self.assertEqual(self.remove("--discard-ignored"), 0)
 
     def test_refused_with_changes_that_git_is_told_not_to_look_at(self):
         self.finish(self.task_id)

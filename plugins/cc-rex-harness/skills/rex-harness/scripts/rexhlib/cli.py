@@ -6,8 +6,9 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Iterator, Mapping, NamedTuple, Optional, Sequence
 
 from . import engine, inbox, model, prompt, verify, worktree
 from .rexio import Rex, RexError
@@ -175,26 +176,27 @@ def _task_add(ctx: Context, args: argparse.Namespace) -> None:
         raise UsageError("依頼文が空です")
     style = args.style or prompt.default_style(ctx.store.home)
     prompt.load_style(ctx.store.home, style)
-    if args.worktree:
-        workspace = _worktree_path(ctx, run, args)
-    else:
-        workspace = _folder(args.workspace) if args.workspace else run["cwd"]
-    task_id = ctx.store.add_task(
-        run["id"],
-        name=args.name,
-        spec=spec,
-        agent=args.agent,
-        model_name=args.model,
-        after=args.after,
-        style=style,
-        edits=not args.read_only,
-        workspace=workspace,
-        branch=args.worktree,
-        base=args.base,
-        prepare=args.prepare,
-        verify=args.verify,
-        verify_timeout=args.verify_timeout,
-    )
+    with _worktree_lock(ctx, fcntl.LOCK_SH):
+        if args.worktree:
+            workspace = _worktree_path(ctx, run, args)
+        else:
+            workspace = _folder(args.workspace) if args.workspace else run["cwd"]
+        task_id = ctx.store.add_task(
+            run["id"],
+            name=args.name,
+            spec=spec,
+            agent=args.agent,
+            model_name=args.model,
+            after=args.after,
+            style=style,
+            edits=not args.read_only,
+            workspace=workspace,
+            branch=args.worktree,
+            base=args.base,
+            prepare=args.prepare,
+            verify=args.verify,
+            verify_timeout=args.verify_timeout,
+        )
     ctx.show(
         _task_data(ctx.store, ctx.store.task(task_id)), f"task {task_id}（{args.name}）を登録しました（{workspace}）"
     )
@@ -203,7 +205,7 @@ def _task_add(ctx: Context, args: argparse.Namespace) -> None:
 def _wait(ctx: Context, args: argparse.Namespace) -> int:
     run = ctx.store.run(args.run)
     with open(engine.wait_lock(ctx.store.home, run["id"]), "a") as lock:
-        if not _take_lock(lock, ctx.clock):
+        if not _take_lock(lock, ctx.clock, fcntl.LOCK_EX):
             return _fail(f"run {run['id']} の wait はもう動いています", EXIT_ALREADY_WAITING)
         _adopt_session(ctx, run)
         outcome = engine.Engine(ctx.store, ctx.rex, run["id"], clock=ctx.clock).wait()
@@ -213,10 +215,18 @@ def _wait(ctx: Context, args: argparse.Namespace) -> int:
     return EXIT_FAILURE if outcome.kind == engine.REX_UNAVAILABLE else 0
 
 
-def _take_lock(lock: Any, clock: Any) -> bool:
+@contextmanager
+def _worktree_lock(ctx: Context, kind: int) -> Iterator[int]:
+    with open(ctx.store.home / "locks" / "worktree.lock", "a") as lock:
+        if not _take_lock(lock, ctx.clock, kind):
+            raise Conflict("ほかの rexh が worktree を片付けているか、タスクを登録しています。少し待ってやり直してください")
+        yield lock.fileno()
+
+
+def _take_lock(lock: Any, clock: Any, kind: int) -> bool:
     for _ in range(LOCK_ATTEMPTS):
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, kind | fcntl.LOCK_NB)
             return True
         except BlockingIOError:
             clock.sleep(LOCK_RETRY_SECONDS)
@@ -462,11 +472,13 @@ def _worktree_remove(ctx: Context, args: argparse.Namespace) -> None:
     task = ctx.store.task(args.task)
     if not task["branch"]:
         raise UsageError(f"task {task['id']} に専用の worktree はありません")
-    users = ctx.store.folder_users(task["workspace"])
-    if users:
-        names = "、".join(f"{row['id']}（{row['name']}、{model.STATE_LABELS[row['state']]}）" for row in users)
-        raise Conflict(f"worktree を使うタスクが残っています: {names}。完了か取り消しのタスクは、wait がタブを閉じると外れます")
-    worktree.remove(ctx.store.run(task["run_id"])["cwd"], task["workspace"], task["branch"])
+    with _worktree_lock(ctx, fcntl.LOCK_EX) as lock:
+        users = ctx.store.folder_users(task["workspace"])
+        if users:
+            names = "、".join(f"{row['id']}（{row['name']}、{model.STATE_LABELS[row['state']]}）" for row in users)
+            raise Conflict(f"worktree を使うタスクが残っています: {names}。完了か取り消しのタスクは、wait がタブを閉じると外れます")
+        cwd = ctx.store.run(task["run_id"])["cwd"]
+        worktree.remove(cwd, task["workspace"], task["branch"], args.discard_ignored, lock)
     ctx.show(
         {"task": task["id"], "removed": task["workspace"], "branch": task["branch"]},
         f"{task['workspace']} を消しました。branch {task['branch']} は残しています",
@@ -589,6 +601,7 @@ def _parser() -> argparse.ArgumentParser:
         add_group("worktree", "専用 worktree を扱う"), "rm", _worktree_remove, "統合済みの worktree を消す（branch は残す）"
     )
     remove.add_argument("task", metavar="TASK")
+    remove.add_argument("--discard-ignored", action="store_true", help="git が無視しているファイルも一緒に消す")
 
     for kind, summary in (
         (model.DONE, "worker 用: 完了を報告する"),

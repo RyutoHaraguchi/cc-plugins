@@ -9,24 +9,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import SCRIPTS, FakeRex, StoreCase
+from support import LIMIT, SCRIPTS, FakeRex, StoreCase, eventually
 
 from rexhlib import verify
 from rexhlib.engine import Engine
 from rexhlib.store import Store
-
-LIMIT = 15
-
-
-def eventually(check):
-    limit = time.monotonic() + LIMIT
-    while time.monotonic() < limit:
-        value = check()
-        if value:
-            return value
-        time.sleep(0.02)
-    raise AssertionError("時間内に条件が成り立たなかった")
-
 
 def is_alive(pid):
     try:

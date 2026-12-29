@@ -4,6 +4,7 @@ import fcntl
 import itertools
 import sys
 import tempfile
+import time
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,6 +16,19 @@ from rexhlib import inbox, model  # noqa: E402
 from rexhlib.engine import Engine  # noqa: E402
 from rexhlib.rexio import RexError, RexNotFound  # noqa: E402
 from rexhlib.store import Store  # noqa: E402
+
+
+LIMIT = 15
+
+
+def eventually(check):
+    limit = time.monotonic() + LIMIT
+    while time.monotonic() < limit:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.02)
+    raise AssertionError("時間内に条件が成り立たなかった")
 
 
 class FakeClock:
