@@ -15,6 +15,7 @@ POLL_SECONDS = 1.0
 LAUNCH_GRACE_SECONDS = 15.0
 SPAWN_SECONDS = 10.0
 REX_FAILURE_SECONDS = 30.0
+ABANDONED_SECONDS = 60.0
 
 NOTICES = "notices"
 ALL_DONE = "all_done"
@@ -43,6 +44,10 @@ def agent_command(task: Mapping[str, Any], attempt: Mapping[str, Any], reports: 
     if task["model"]:
         command += ["--model", task["model"]]
     return [*command, text]
+
+
+def wait_lock(home: Path, run_id: str) -> Path:
+    return home / "locks" / f"wait-{run_id}.lock"
 
 
 def find_tab(store: Store, rex: Any, task: Mapping[str, Any]) -> Optional[str]:
@@ -88,6 +93,7 @@ class Engine:
         self.is_running = is_running
         self.find_agent_session = find_agent_session
         self.observed: dict[tuple[str, int], tuple[str, float]] = {}
+        self.unattended_since: dict[str, float] = {}
         self.rex_failing_since: Optional[float] = None
         self.rex_error = ""
 
@@ -121,7 +127,14 @@ class Engine:
             return self._last_observed(task)[0] == model.WORKING
         if task["state"] != model.WAITING or self.store.unmet_dependencies(task):
             return False
-        return all(holder["state"] not in model.NEEDS_MAIN for holder in self.store.folder_holders(task))
+        return all(
+            holder["state"] not in model.NEEDS_MAIN and not self._is_abandoned(holder["run_id"])
+            for holder in self.store.folder_holders(task)
+        )
+
+    def _is_abandoned(self, run_id: str) -> bool:
+        since = self.unattended_since.get(run_id)
+        return since is not None and self.clock.now() - since >= ABANDONED_SECONDS
 
     def tick(self) -> None:
         failures = []
@@ -146,9 +159,18 @@ class Engine:
         yield from ((self._close_leftover_tab, task) for task in self.store.tasks_with_leftover_tab(self.run_id))
         yield self.store.announce_integrations, self.run_id
         yield from ((self._launch, task) for task in self._tasks(model.WAITING))
+        yield self._watch_other_runs, self._tasks(model.WAITING)
 
     def _tasks(self, *states: str) -> list[Any]:
         return self.store.tasks(self.run_id, *states)
+
+    def _watch_other_runs(self, waiting: Sequence[Mapping[str, Any]]) -> None:
+        runs = {holder["run_id"] for task in waiting for holder in self.store.folder_holders(task)} - {self.run_id}
+        self.unattended_since = {
+            run_id: self.unattended_since.get(run_id, self.clock.now())
+            for run_id in runs
+            if not verify.is_locked(wait_lock(self.store.home, run_id))
+        }
 
     def _import_reports(self, task: Mapping[str, Any]) -> None:
         for entry in inbox.read(self.store.home, task["id"], task["attempt"]):

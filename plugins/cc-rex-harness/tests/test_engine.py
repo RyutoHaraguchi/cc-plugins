@@ -712,6 +712,40 @@ class Wait(EngineCase):
         self.drive(1, other_engine)
         self.assertEqual(self.engine.outcome().kind, engine_module.STALLED)
 
+    def blocked_by_another_run(self):
+        other_run = self.add_run()
+        holder = self.add_task("holder", run_id=other_run)
+        self.drive(1, self.start_engine(other_run))
+        return other_run, holder, self.add_task("mine")
+
+    def test_stalls_when_nobody_waits_on_the_run_that_holds_the_folder(self):
+        _, _, mine = self.blocked_by_another_run()
+        started = self.clock.now()
+        self.limit_wait(120)
+        self.assertEqual(self.engine.wait().kind, engine_module.STALLED)
+        self.assertGreaterEqual(self.clock.now() - started, 60)
+        self.assertEqual((self.state(mine), self.rex.launches), (model.WAITING, 1))
+
+    def test_the_minute_starts_again_whenever_the_other_run_is_waited_on(self):
+        other_run, _, _ = self.blocked_by_another_run()
+        for seconds in (200, 5):
+            lock = self.hold_wait_lock(other_run)
+            self.drive(seconds)
+            self.assertIsNone(self.engine.outcome())
+            lock.close()
+            self.drive(50)
+            self.assertIsNone(self.engine.outcome())
+        self.drive(20)
+        self.assertEqual(self.engine.outcome().kind, engine_module.STALLED)
+
+    def test_own_work_goes_on_while_another_run_holds_a_folder(self):
+        self.blocked_by_another_run()
+        reader = self.add_task("reader", edits=False)
+        self.drive()
+        self.work(reader)
+        self.drive(100)
+        self.assertIsNone(self.engine.outcome())
+
     def test_rex_outage_is_not_a_stopped_worker(self):
         task_id = self.add_task(verify="make test")
         self.drive()

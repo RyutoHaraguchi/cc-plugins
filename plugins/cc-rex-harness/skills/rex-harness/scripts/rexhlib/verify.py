@@ -35,8 +35,12 @@ def _runner_lock(home: Path, verification_id: int) -> Path:
 
 
 def is_running(home: Path, verification_id: int) -> bool:
+    return is_locked(_runner_lock(home, verification_id))
+
+
+def is_locked(path: Path) -> bool:
     try:
-        with open(_runner_lock(home, verification_id)) as lock:
+        with open(path) as lock:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except FileNotFoundError:
         return False

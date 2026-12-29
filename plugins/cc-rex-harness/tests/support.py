@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import itertools
 import sys
 import tempfile
@@ -74,6 +75,10 @@ class StoreCase(unittest.TestCase):
 
 
 class Crash(BaseException):
+    pass
+
+
+class Endless(Exception):
     pass
 
 
@@ -185,6 +190,18 @@ class EngineCase(StoreCase):
         for _ in range(int(seconds)):
             (engine or self.engine).tick()
             self.clock.sleep(1)
+
+    def limit_wait(self, seconds):
+        def stop():
+            raise Endless(f"{seconds} 秒たっても wait が終わらない")
+
+        self.clock.script = iter([*[lambda: None] * seconds, stop])
+
+    def hold_wait_lock(self, run_id):
+        lock = open(self.store.home / "locks" / f"wait-{run_id}.lock", "a")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return lock
 
     def tab(self, task_id):
         label = f"rexh:{task_id}:{self.store.task(task_id)['attempt']}"

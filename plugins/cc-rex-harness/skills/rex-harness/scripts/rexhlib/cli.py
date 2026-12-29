@@ -17,6 +17,8 @@ EXIT_FAILURE = 1
 EXIT_USAGE = 2
 EXIT_CONFLICT = 3
 EXIT_ALREADY_WAITING = 4
+LOCK_ATTEMPTS = 5
+LOCK_RETRY_SECONDS = 0.1
 PASSED_ENVIRONMENT = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
 
 HINTS = {
@@ -201,10 +203,8 @@ def _task_add(ctx: Context, args: argparse.Namespace) -> None:
 
 def _wait(ctx: Context, args: argparse.Namespace) -> int:
     run = ctx.store.run(args.run)
-    with open(ctx.store.home / "locks" / f"wait-{run['id']}.lock", "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with open(engine.wait_lock(ctx.store.home, run["id"]), "a") as lock:
+        if not _take_lock(lock, ctx.clock):
             return _fail(f"run {run['id']} の wait はもう動いています", EXIT_ALREADY_WAITING)
         _adopt_session(ctx, run)
         outcome = engine.Engine(ctx.store, ctx.rex, run["id"], clock=ctx.clock).wait()
@@ -212,6 +212,16 @@ def _wait(ctx: Context, args: argparse.Namespace) -> int:
         ctx.show(_outcome_data(ctx.store, run, tasks, outcome), _outcome_text(ctx.store, run, tasks, outcome))
         ctx.store.mark_delivered(notice["id"] for notice in outcome.notices)
     return EXIT_FAILURE if outcome.kind == engine.REX_UNAVAILABLE else 0
+
+
+def _take_lock(lock: Any, clock: Any) -> bool:
+    for _ in range(LOCK_ATTEMPTS):
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            clock.sleep(LOCK_RETRY_SECONDS)
+    return False
 
 
 def _adopt_session(ctx: Context, run: Mapping[str, Any]) -> None:
@@ -286,11 +296,22 @@ def _result_text(store: Store, task: Mapping[str, Any]) -> str:
 def _unresolved_text(store: Store, task: Mapping[str, Any]) -> str:
     line = _task_text(store, task)
     if task["state"] == model.WAITING:
-        return line
+        holders = [] if store.unmet_dependencies(task) else store.folder_holders(task)
+        return "\n".join([line, *(_release_hint(row) for row in holders if row["run_id"] != task["run_id"])])
     report = _last_report(store, task)
     body = task["detail"] if task["reason"] else report and report["body"]
     kind = task["reason"] or (model.ASK if task["state"] == model.ASKING else task["state"])
     return "\n".join([line, *([_indent(body)] if body else []), _hint(kind, task["id"], task["name"])])
+
+
+def _release_hint(holder: Mapping[str, Any]) -> str:
+    resume = f"rexh wait --run {holder['run_id']}"
+    if holder["state"] in model.FINAL:
+        return f"  → {resume} を動かすと、{holder['id']} のタブが閉じてフォルダが空く"
+    return (
+        f"  → run {holder['run_id']} は別の指揮。rexh status --run {holder['run_id']} で確かめ、"
+        f"続けるなら {resume}、手放すなら rexh cancel {holder['id']}"
+    )
 
 
 def _status(ctx: Context, args: argparse.Namespace) -> None:

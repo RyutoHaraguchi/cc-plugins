@@ -1,5 +1,4 @@
 import contextlib
-import fcntl
 import io
 import json
 import os
@@ -205,10 +204,41 @@ class Waiting(CliCase):
 
     def test_a_second_wait_is_refused(self):
         self.add()
-        with open(self.store.home / "locks" / f"wait-{self.run_id}.lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.assertEqual(self.rexh("wait", "--run", self.run_id)[0], 4)
+        self.hold_wait_lock(self.run_id)
+        self.assertEqual(self.rexh("wait", "--run", self.run_id)[0], 4)
         self.assertEqual(self.rex.launches, 0)
+
+    def test_a_lock_that_is_only_being_checked_does_not_refuse_the_wait(self):
+        lock = self.hold_wait_lock(self.run_id)
+        self.assertEqual(self.wait(lock.close)["outcome"], "stalled")
+
+    def test_a_folder_held_by_an_abandoned_run_is_named_with_the_way_out(self):
+        other_run = self.ok("run", "create", "--name", "前の指揮", "--cwd", self.repo)["run"]
+        holder = self.add(run=other_run, name="holder")
+        self.start_engine(other_run).tick()
+        self.add()
+        self.limit_wait(120)
+        code, out = self.rexh("wait", "--run", self.run_id)
+        self.assertEqual(code, 0)
+        for part in ("進められるタスクがない", holder, other_run, f"rexh wait --run {other_run}", f"rexh cancel {holder}"):
+            self.assertIn(part, out)
+
+        self.ok("cancel", holder)
+        self.assertEqual(len(self.rex.tabs), 0)
+        self.engine.tick()
+        self.assertEqual(len(self.rex.tabs), 1)
+
+    def test_a_tab_left_by_a_finished_task_of_another_run_is_named_too(self):
+        other_run = self.ok("run", "create", "--name", "前の指揮", "--cwd", self.repo)["run"]
+        holder = self.add(run=other_run, name="holder")
+        self.start_engine(other_run).tick()
+        self.rex.fail_at["close"] = cli.RexError("閉じられない")
+        self.ok("cancel", holder)
+        self.add()
+        self.limit_wait(120)
+        _, out = self.rexh("wait", "--run", self.run_id)
+        self.assertIn(f"rexh wait --run {other_run}", out)
+        self.assertNotIn(f"rexh cancel {holder}", out)
 
     def test_a_notice_that_could_not_be_printed_is_delivered_later(self):
         task_id = self.add()
