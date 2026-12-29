@@ -12,6 +12,10 @@ class WorktreeError(Exception):
     pass
 
 
+class Refused(WorktreeError):
+    pass
+
+
 def _git(cwd: str, *args: str) -> str:
     try:
         result = subprocess.run(
@@ -70,7 +74,8 @@ def ensure(cwd: str, path: str, branch: str, base: Optional[str]) -> None:
     if os.path.lexists(path):
         _check_reusable(cwd, path, branch)
         return
-    _git(cwd, "worktree", "prune")
+    if f"worktree {path}" in _git(cwd, "worktree", "list", "--porcelain").splitlines():
+        _git(cwd, "worktree", "remove", path)
     if branch_exists(cwd, branch):
         _git(cwd, "worktree", "add", path, branch)
     else:
@@ -86,3 +91,30 @@ def _check_reusable(cwd: str, path: str, branch: str) -> None:
         raise WorktreeError(f"{path} は作成の途中で止まった worktree。中身を確かめて消してからやり直す")
     if not _succeeds(path, "symbolic-ref", "--quiet", "HEAD") or _git(path, "symbolic-ref", "HEAD") != f"refs/heads/{branch}":
         raise WorktreeError(f"{path} で branch {branch} が checkout されていない")
+
+
+def remove(cwd: str, path: str, branch: str) -> None:
+    if not os.path.isdir(path):
+        raise Refused(f"{path} はもうありません")
+    try:
+        _check_reusable(cwd, path, branch)
+        if _git(path, "status", "--porcelain", "--untracked-files=all"):
+            raise Refused(f"{path} に commit していない変更があります")
+        if not _succeeds(cwd, "merge-base", "--is-ancestor", f"refs/heads/{branch}", "HEAD"):
+            raise Refused(f"branch {branch} の commit が {cwd} の HEAD に含まれていません")
+        _git(cwd, "worktree", "remove", path)
+    except WorktreeError as error:
+        raise Refused(f"worktree を消しません: {error}")
+    _remove_empty_parents(path)
+
+
+def _remove_empty_parents(path: str) -> None:
+    folder = os.path.dirname(path)
+    while folder != os.path.dirname(folder):
+        try:
+            os.rmdir(folder)
+        except OSError:
+            return
+        if folder.endswith(".rexh"):
+            return
+        folder = os.path.dirname(folder)

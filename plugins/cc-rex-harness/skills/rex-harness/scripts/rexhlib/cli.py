@@ -407,6 +407,20 @@ def _integrated(ctx: Context, args: argparse.Namespace) -> None:
     )
 
 
+def _worktree_remove(ctx: Context, args: argparse.Namespace) -> None:
+    task = ctx.store.task(args.task)
+    if not task["branch"]:
+        raise UsageError(f"task {task['id']} に専用の worktree はありません")
+    users = ctx.store.unfinished_in(task["workspace"])
+    if users:
+        raise Conflict("worktree を使うタスクが残っています: " + "、".join(f"{row['id']}（{row['name']}）" for row in users))
+    worktree.remove(ctx.store.run(task["run_id"])["cwd"], task["workspace"], task["branch"])
+    ctx.show(
+        {"task": task["id"], "removed": task["workspace"], "branch": task["branch"]},
+        f"{task['workspace']} を消しました。branch {task['branch']} は残しています",
+    )
+
+
 def _report(args: argparse.Namespace) -> int:
     try:
         inbox.write(default_home(), args.task, args.attempt, args.kind, _text(args))
@@ -511,6 +525,11 @@ def _parser() -> argparse.ArgumentParser:
     integrated = add_task_command("integrated", _integrated, "タスクの変更を後続の作業場所に取り込んだと記録する")
     integrated.add_argument("--into", action="append", default=[], metavar="TASK", help="後続（繰り返し可）")
 
+    remove = add(
+        add_group("worktree", "専用 worktree を扱う"), "rm", _worktree_remove, "統合済みの worktree を消す（branch は残す）"
+    )
+    remove.add_argument("task", metavar="TASK")
+
     for kind, summary in (
         (model.DONE, "worker 用: 完了を報告する"),
         (model.FAIL, "worker 用: 失敗を報告する"),
@@ -537,10 +556,10 @@ def main(argv: Optional[Sequence[str]] = None, rex: Any = None, clock: Any = eng
     store = Store(default_home(), clock.now)
     try:
         return args.action(Context(store, rex or Rex(), clock, args.json), args) or 0
+    except (Conflict, worktree.Refused) as error:
+        return _fail(error, EXIT_CONFLICT)
     except (UsageError, NotFound, prompt.StyleError, worktree.WorktreeError) as error:
         return _fail(error, EXIT_USAGE)
-    except Conflict as error:
-        return _fail(error, EXIT_CONFLICT)
     except Stale as error:
         return _fail(f"task {error} の状態が変わりました。status を見てやり直してください", EXIT_CONFLICT)
     except RexError as error:

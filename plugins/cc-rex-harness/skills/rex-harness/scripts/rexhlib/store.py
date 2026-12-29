@@ -399,6 +399,11 @@ class Store:
         )
         return [holder for holder in holders if model.folders_overlap(holder["workspace"], task["workspace"])]
 
+    def unfinished_in(self, workspace: str) -> list[sqlite3.Row]:
+        return self._all(
+            "SELECT * FROM tasks WHERE workspace = ? AND state NOT IN ('done', 'cancelled') ORDER BY rowid", workspace
+        )
+
     def claim_launch(self, seen: Mapping[str, Any], agent_session_id: Optional[str]) -> Optional[sqlite3.Row]:
         with self._write():
             task = self._expect(seen)
