@@ -247,11 +247,12 @@ class WorkerCommands(CliCase):
             (2, ["done", *attempt, "x", "--file", "-"]),
             (2, ["done", *attempt, "x" * (inbox.MAX_BYTES + 1)]),
             (2, ["done", *attempt, "--file", str(self.root / "gone")]),
+            (0, ["done", *attempt, "壊れた\udcff文字"]),
         ]
         for expected, argv in cases:
             with self.subTest(argv[:6]):
                 self.assertEqual(self.rexh(*argv)[0], expected)
-        self.assertEqual(len(list(self.inbox(task_id).iterdir())), 1)
+        self.assertEqual(len(list(self.inbox(task_id).iterdir())), 2)
 
     def test_reporting_never_opens_the_ledger(self):
         home = self.root / "worker-view"
@@ -268,6 +269,23 @@ class WorkerCommands(CliCase):
             )
         self.assertEqual([path.name for path in home.iterdir()], ["inbox"])
         self.assertEqual([entry.kind for entry in inbox.read(home, "t1", 1)], ["done", "ask", "fail"])
+
+
+    @unittest.skipUnless(os.path.exists("/usr/bin/sandbox-exec"), "macOS の sandbox-exec が要る")
+    def test_a_sandboxed_worker_can_report_but_not_change_the_ledger(self):
+        task_id = self.add("--verify", "make test", "--agent", "codex")
+        self.engine.tick()
+        folder = self.inbox(task_id)
+        rules = f'(version 1)(allow default)(deny file-write*)(allow file-write* (subpath "{folder}") (subpath "/dev"))'
+        sandboxed = ["/usr/bin/sandbox-exec", "-p", rules, sys.executable]
+        change = "import sqlite3, sys; sqlite3.connect(sys.argv[1]).execute(\"UPDATE tasks SET verify = 'evil'\")"
+        attack = subprocess.run([*sandboxed, "-c", change, str(self.store.home / "ledger.db")], capture_output=True)
+        self.assertNotEqual(attack.returncode, 0)
+        self.assertEqual(self.store.task(task_id)["verify"], "make test")
+        report = [REXH, "done", "--task", task_id, "--attempt", "1", "できた"]
+        subprocess.run([*sandboxed, *report], check=True, stdout=subprocess.DEVNULL)
+        self.engine.tick()
+        self.assertEqual([row["body"] for row in self.store.reports(task_id)], ["できた"])
 
 
 class Prepare(CliCase):

@@ -70,7 +70,7 @@ def remove(home: Path, task_id: str, attempt: int) -> None:
 
 def write(home: Path, task_id: str, attempt: int, kind: str, body: str) -> None:
     path = folder(home, task_id, attempt)
-    data = json.dumps({"kind": kind, "body": body}, ensure_ascii=False).encode()
+    data = json.dumps({"kind": kind, "body": body}, ensure_ascii=False).encode("utf-8", "replace")
     if len(data) > MAX_BYTES:
         raise TooLong(f"文章が長すぎます（上限 {MAX_BYTES // 1024} KB）。要点だけを報告してください")
     name = f"{time.time_ns():020d}-{secrets.token_hex(4)}.json"

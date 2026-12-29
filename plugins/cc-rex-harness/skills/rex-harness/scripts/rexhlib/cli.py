@@ -250,7 +250,9 @@ def _outcome_text(
     if outcome.kind == engine.REX_UNAVAILABLE:
         return f"{title}: rex の呼び出しに {engine.REX_FAILURE_SECONDS:g} 秒続けて失敗した。worker は止めていない\n{outcome.error}"
     if outcome.kind == engine.ALL_DONE:
-        return f"{title}: 全タスク完了\n\n" + "\n".join(_result_text(store, task) for task in tasks)
+        cancelled = sum(task["state"] == model.CANCELLED for task in tasks)
+        summary = f"全タスク終了（完了 {len(tasks) - cancelled}、取り消し {cancelled}）" if cancelled else "全タスク完了"
+        return f"{title}: {summary}\n\n" + "\n".join(_result_text(store, task) for task in tasks)
     if outcome.kind == engine.STALLED:
         unresolved = [_unresolved_text(store, task) for task in tasks if task["state"] not in model.FINAL]
         return f"{title}: 進められるタスクがない\n\n" + ("\n".join(unresolved) or "  タスクが登録されていない")
