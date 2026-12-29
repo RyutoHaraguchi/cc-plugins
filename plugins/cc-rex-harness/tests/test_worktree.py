@@ -190,6 +190,29 @@ class Integration(WorktreeCase):
         self.assertEqual(self.state(follow), model.RUNNING)
         self.assertTrue((self.place("y") / "work").exists())
 
+    def test_only_the_dependents_named_in_a_delivered_notice_are_recorded(self):
+        part = self.add("--worktree", "x", name="part")
+        first = self.add("--worktree", "first", "--after", part, name="first")
+        self.drive()
+        commit(self.place("x"), "work")
+        self.finish(part)
+        self.assertEqual(self.rexh("integrated", part)[0], 3)
+        self.assertIn("wait", self.err)
+        self.assertIn(first, self.wait()["notices"][-1]["body"])
+        git(self.place("first"), "merge", "x")
+        second = self.add("--worktree", "second", "--after", part, name="second")
+        self.drive()
+        self.assertEqual(self.rexh("integrated", part, "--into", second)[0], 3)
+        self.assertEqual(self.ok("integrated", part)["into"], [first])
+        self.drive()
+        self.assertEqual((self.state(first), self.state(second)), (model.RUNNING, model.WAITING))
+        self.assertIn(second, self.wait()["notices"][-1]["body"])
+        git(self.place("second"), "merge", "x")
+        self.assertEqual(self.ok("integrated", part)["into"], [second])
+        self.drive()
+        self.assertEqual(self.state(second), model.RUNNING)
+        self.assertTrue((self.place("second") / "work").exists())
+
     def test_a_later_dependency_is_merged_into_the_same_worktree(self):
         parts = [self.add("--worktree", name, name=name) for name in ("a", "b")]
         merge = self.add("--worktree", "y", "--after", parts[0], "--after", parts[1], name="merge")
@@ -199,6 +222,7 @@ class Integration(WorktreeCase):
             self.complete(part)
             self.ok("approve", part)
             self.drive()
+            self.assertIn((part, model.INTEGRATE), self.deliver())
             git(self.place("y"), "merge", "--no-edit", name)
             self.ok("integrated", part)
         self.drive()

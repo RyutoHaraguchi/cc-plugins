@@ -158,6 +158,10 @@ class Dependencies(StoreCase):
         for task in self.store.tasks(self.run_id, model.DONE):
             self.store.announce_integration(task, self.store.unannounced_dependents(task))
 
+    def tell(self):
+        self.announce()
+        self.store.mark_delivered([row["id"] for row in self.store.undelivered_notices(self.run_id)])
+
     def integrations(self):
         return [notice for notice in self.notices() if notice[1] == model.INTEGRATE]
 
@@ -180,7 +184,8 @@ class Dependencies(StoreCase):
                 self.finish(review)
                 self.announce()
                 self.assertEqual(self.unmet(fix), [review])
-                self.assertEqual(self.integrations()[-1], (review, model.INTEGRATE))
+                self.assertEqual(self.integrations(), [(review, model.INTEGRATE)])
+                self.tell()
                 self.store.integrate(review)
                 self.assertEqual(self.unmet(fix), [])
 
@@ -199,6 +204,7 @@ class Dependencies(StoreCase):
         for part in parts:
             self.finish(part)
         self.assertEqual(self.unmet(merge), parts)
+        self.tell()
         self.store.integrate(parts[0])
         self.assertEqual(self.unmet(merge), [parts[1]])
         self.store.integrate(parts[1])
@@ -209,6 +215,7 @@ class Dependencies(StoreCase):
         left, right = (self.add_task(name, after=[part]) for name in ("left", "right"))
         stranger = self.add_task("stranger")
         self.finish(part)
+        self.tell()
         self.store.integrate(part, [left])
         self.assertEqual((self.unmet(left), self.unmet(right)), ([], [part]))
         with self.assertRaises(NotFound):

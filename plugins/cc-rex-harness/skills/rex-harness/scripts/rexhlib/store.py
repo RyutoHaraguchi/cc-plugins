@@ -51,8 +51,8 @@ CREATE INDEX tasks_by_run ON tasks(run_id);
 CREATE TABLE deps (
   task_id TEXT NOT NULL REFERENCES tasks(id),
   depends_on TEXT NOT NULL REFERENCES tasks(id),
+  notice_id INTEGER REFERENCES notices(id),
   integrated_at REAL,
-  announced_at REAL,
   PRIMARY KEY (task_id, depends_on)
 );
 CREATE TABLE attempts (
@@ -231,7 +231,8 @@ class Store:
 
     def dependents(self, task_id: str) -> list[sqlite3.Row]:
         return self._all(
-            "SELECT tasks.*, deps.integrated_at, deps.announced_at FROM deps JOIN tasks ON tasks.id = deps.task_id"
+            "SELECT tasks.*, deps.integrated_at, deps.notice_id, notices.delivered_at AS notified_at"
+            " FROM deps JOIN tasks ON tasks.id = deps.task_id LEFT JOIN notices ON notices.id = deps.notice_id"
             " WHERE deps.depends_on = ? ORDER BY tasks.rowid",
             task_id,
         )
@@ -371,8 +372,8 @@ class Store:
             raise Stale(seen["id"])
         return current
 
-    def _notify(self, task: Mapping[str, Any], kind: str, body: str) -> None:
-        self._insert(
+    def _notify(self, task: Mapping[str, Any], kind: str, body: str) -> int:
+        return self._insert(
             "notices", run_id=task["run_id"], task_id=task["id"], kind=kind, body=body, created_at=self.now()
         )
 
@@ -712,11 +713,18 @@ class Store:
                     raise NotFound(f"task {dependent_id} は {task_id} の後続ではありません")
                 if dependents[dependent_id]["state"] != model.WAITING:
                     raise Conflict(f"task {dependent_id} はもう待機していません")
-            targets = [
+            waiting = [
                 row for row in dependents.values() if row["state"] == model.WAITING and (not chosen or row["id"] in chosen)
             ]
-            if not targets:
+            if not waiting:
                 raise Conflict(f"task {task_id} には、まだ始まっていない後続がありません")
+            targets = [row for row in waiting if row["notified_at"] is not None]
+            unnotified = "、".join(row["id"] for row in waiting if row["notified_at"] is None)
+            if not targets or (chosen and unnotified):
+                raise Conflict(
+                    f"後続 {unnotified} は、統合待ちの通知にまだ載っていません。"
+                    "wait を動かし、通知に書かれた場所へ取り込んでから記録してください"
+                )
             for row in targets:
                 self._db.execute(
                     "UPDATE deps SET integrated_at = coalesce(integrated_at, ?) WHERE task_id = ? AND depends_on = ?",
@@ -730,7 +738,7 @@ class Store:
             for row in self.dependents(task["id"])
             if row["state"] == model.WAITING
             and row["integrated_at"] is None
-            and row["announced_at"] is None
+            and row["notice_id"] is None
             and self._needs_integration(row, task)
         ]
 
@@ -740,11 +748,13 @@ class Store:
         source = f"branch {task['branch']}（{task['workspace']}）" if task["branch"] else task["workspace"]
         places = "\n".join(f"- {row['id']}（{row['name']}）: {row['workspace']}" for row in dependents)
         with self._write():
-            self._notify(task, model.INTEGRATE, f"{source} の変更を、次の後続の作業場所へ取り込む\n{places}")
+            notice_id = self._notify(
+                task, model.INTEGRATE, f"{source} の変更を、次の後続の作業場所へ取り込む\n{places}"
+            )
             for row in dependents:
                 self._db.execute(
-                    "UPDATE deps SET announced_at = ? WHERE task_id = ? AND depends_on = ?",
-                    (self.now(), row["id"], task["id"]),
+                    "UPDATE deps SET notice_id = ? WHERE task_id = ? AND depends_on = ?",
+                    (notice_id, row["id"], task["id"]),
                 )
 
     def undelivered_notices(self, run_id: str) -> list[sqlite3.Row]:
