@@ -319,8 +319,24 @@ class Verification(EngineCase):
 
 
 class Dependencies(EngineCase):
+    def test_follower_receives_the_final_report_of_its_dependency(self):
+        first = self.add_task("調査", edits=False)
+        second = self.add_task("実装", after=[first])
+        self.drive()
+        self.work(first)
+        self.report(first, body="原因は parse_date")
+        self.rest(first)
+        if self.store.task(first)["state"] == model.APPROVAL:
+            self.store.approve(first)
+        self.drive(2)
+        text = self.tab(second).command[-1]
+        self.assertIn("前のタスクの報告: 調査", text)
+        self.assertIn("原因は parse_date", text)
+
     def test_other_folder_waits_for_integration(self):
-        part = self.add_task("part", workspace=str(self.root), edits=False, verify="make test")
+        elsewhere = self.root / "part"
+        elsewhere.mkdir()
+        part = self.add_task("part", workspace=str(elsewhere), verify="make test")
         follow = self.add_task("follow", after=[part])
         self.drive()
         self.complete(part)

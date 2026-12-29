@@ -333,7 +333,7 @@ class Engine:
             worktree.ensure(run["cwd"], task["workspace"], task["branch"], task["base"])
         elif not os.path.isdir(task["workspace"]):
             raise worktree.WorktreeError(f"作業フォルダ {task['workspace']} がない")
-        text = prompt.build(task, style)
+        text = prompt.build(task, style, self.store.dependency_results(task["id"]))
         (self.store.home / "prompts" / f"{task['id']}-{task['attempt']}.md").write_text(text, encoding="utf-8")
         reports = inbox.create(self.store.home, task["id"], task["attempt"])
         command = agent_command(task, self.store.attempt(task["id"], task["attempt"]), reports, text)

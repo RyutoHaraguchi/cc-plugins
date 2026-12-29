@@ -130,6 +130,17 @@ class Dependencies(StoreCase):
         self.finish(first)
         self.assertEqual(self.unmet(second), [])
 
+    def test_a_reader_elsewhere_needs_no_integration(self):
+        reader = self.add_task("reader", workspace=str(self.root / "a"), edits=False)
+        in_worktree = self.add_task("review", workspace=str(self.root / "b"), edits=False, branch="feat/b")
+        follow = self.add_task("follow", after=[reader, in_worktree])
+        self.finish(reader)
+        self.finish(in_worktree)
+        self.assertEqual(self.unmet(follow), [in_worktree])
+        self.store.announce_integrations(self.run_id)
+        self.assertNotIn((reader, "integrate"), self.notices())
+        self.assertIn((in_worktree, "integrate"), self.notices())
+
     def test_fan_in_waits_for_every_integration(self):
         parts = [self.add_task(name, workspace=str(self.root / name)) for name in ("a", "b")]
         merge = self.add_task("merge", after=parts)

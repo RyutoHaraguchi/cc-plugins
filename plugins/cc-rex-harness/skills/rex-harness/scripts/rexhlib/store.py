@@ -245,6 +245,15 @@ class Store:
     def reports(self, task_id: str) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM reports WHERE task_id = ? ORDER BY id", task_id)
 
+    def dependency_results(self, task_id: str) -> list[sqlite3.Row]:
+        return self._all(
+            "SELECT tasks.name, reports.body FROM deps JOIN tasks ON tasks.id = deps.depends_on"
+            " JOIN reports ON reports.id = (SELECT max(id) FROM reports"
+            "  WHERE task_id = tasks.id AND attempt = tasks.attempt AND kind = 'done')"
+            " WHERE deps.task_id = ? ORDER BY tasks.rowid",
+            task_id,
+        )
+
     def inputs(self, task_id: str) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM outbox WHERE task_id = ? ORDER BY id", task_id)
 
@@ -385,7 +394,9 @@ class Store:
 
     @staticmethod
     def _needs_integration(task: Mapping[str, Any], dependency: Mapping[str, Any]) -> bool:
-        return dependency["workspace"] != task["workspace"] and dependency["integrated_at"] is None
+        may_hold_changes = dependency["edits"] or dependency["branch"]
+        elsewhere = dependency["workspace"] != task["workspace"]
+        return bool(may_hold_changes and elsewhere and dependency["integrated_at"] is None)
 
     def folder_holders(self, task: Mapping[str, Any]) -> list[sqlite3.Row]:
         if not task["edits"]:
@@ -682,13 +693,18 @@ class Store:
     def announce_integrations(self, run_id: str) -> None:
         with self._write():
             for task in self.tasks(run_id, model.DONE):
-                pending = self._all(
-                    "SELECT tasks.id, tasks.name, tasks.workspace FROM deps JOIN tasks ON tasks.id = deps.task_id"
-                    " WHERE deps.depends_on = ? AND deps.integrated_at IS NULL AND deps.announced_at IS NULL"
-                    " AND tasks.state = 'waiting' AND tasks.workspace != ? ORDER BY tasks.rowid",
+                waiting = self._all(
+                    "SELECT tasks.id, tasks.name, tasks.workspace, deps.integrated_at"
+                    " FROM deps JOIN tasks ON tasks.id = deps.task_id"
+                    " WHERE deps.depends_on = ? AND deps.announced_at IS NULL"
+                    " AND tasks.state = 'waiting' ORDER BY tasks.rowid",
                     task["id"],
-                    task["workspace"],
                 )
+                pending = [
+                    row
+                    for row in waiting
+                    if self._needs_integration(row, {**dict(task), "integrated_at": row["integrated_at"]})
+                ]
                 if not pending:
                     continue
                 names = "、".join(f"{row['id']}（{row['name']}）" for row in pending)
