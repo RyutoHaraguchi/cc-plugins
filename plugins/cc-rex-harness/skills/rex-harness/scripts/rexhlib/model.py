@@ -25,6 +25,7 @@ TRANSITIONS = {
     CANCELLED: set(),
 }
 FINAL = frozenset({DONE, CANCELLED})
+ATTEMPT_OVER = FINAL | {WAITING}
 PROGRESSING = frozenset({LAUNCHING, RUNNING, VERIFYING})
 NEEDS_MAIN = frozenset({ASKING, APPROVAL, ATTENTION})
 
@@ -88,7 +89,7 @@ NOTICE_LABELS = {
     APPROVAL: "承認待ち",
     INTEGRATE: "統合待ち",
     REPORT_REJECTED: "読めない報告",
-    REPORT_LATE: "完了の後に届いた報告",
+    REPORT_LATE: "終わった試行から届いた報告",
     **REASON_LABELS,
 }
 
@@ -120,6 +121,12 @@ def check_transition(source: str, target: str) -> None:
 class Observation(NamedTuple):
     state: str
     message: str = ""
+
+
+def reopens(report: str, state: str, reason: Optional[str]) -> bool:
+    if state == ATTENTION:
+        return report != DONE or reason not in OUTLASTS_DONE
+    return state in (ASKING, VERIFYING, APPROVAL)
 
 
 def classify(records: Iterable[Mapping[str, Any]]) -> Observation:
@@ -177,7 +184,7 @@ def decide(now: Situation) -> Decision:
 def _decide_asking(now: Situation, turn: str) -> Decision:
     working_on = now.observed == WORKING and now.settled and not now.queued_input
     answered_in_tab = now.turn == ENDED and now.observed == WORKING
-    if now.report or answered_in_tab or working_on:
+    if answered_in_tab or working_on:
         return Decision(RESUME, RUNNING)
     if now.observed == GONE:
         return Decision(RAISE, turn, EXITED)
@@ -185,8 +192,6 @@ def _decide_asking(now: Situation, turn: str) -> Decision:
 
 
 def _decide_attention(now: Situation, turn: str) -> Decision:
-    if now.report and not (now.report == DONE and now.reason in OUTLASTS_DONE):
-        return Decision(RESUME, RUNNING)
     if now.reason not in RESUMES_ON:
         return Decision(STAY, now.turn)
     if now.observed == GONE:

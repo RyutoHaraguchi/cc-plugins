@@ -55,17 +55,27 @@ def create(home: Path, task_id: str, attempt: int) -> Path:
     return path
 
 
-def remove(home: Path, task_id: str, attempt: int) -> None:
+def _closed_folder(home: Path, task_id: str, attempt: int) -> Path:
     path = folder(home, task_id, attempt)
-    discarded = path.with_name(f".removed-{secrets.token_hex(8)}")
+    return path.with_name(f"{path.name}.closed")
+
+
+def close(home: Path, task_id: str, attempt: int) -> None:
+    closed = _closed_folder(home, task_id, attempt)
+    if os.path.lexists(closed):
+        return
     try:
-        path.rename(discarded)
+        folder(home, task_id, attempt).rename(closed)
     except FileNotFoundError:
         return
-    if discarded.is_symlink():
-        discarded.unlink()
+
+
+def remove(home: Path, task_id: str, attempt: int) -> None:
+    closed = _closed_folder(home, task_id, attempt)
+    if closed.is_symlink():
+        closed.unlink()
     else:
-        shutil.rmtree(discarded, ignore_errors=True)
+        shutil.rmtree(closed, ignore_errors=True)
 
 
 def write(home: Path, task_id: str, attempt: int, kind: str, body: str) -> None:
@@ -83,7 +93,11 @@ def write(home: Path, task_id: str, attempt: int, kind: str, body: str) -> None:
 
 
 def _open_folder(home: Path, task_id: str, attempt: int) -> int:
-    return os.open(folder(home, task_id, attempt), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        return os.open(folder(home, task_id, attempt), flags)
+    except FileNotFoundError:
+        return os.open(_closed_folder(home, task_id, attempt), flags)
 
 
 def read(home: Path, task_id: str, attempt: int) -> Iterator[Entry]:

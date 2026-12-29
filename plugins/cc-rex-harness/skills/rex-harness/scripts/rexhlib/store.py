@@ -527,9 +527,12 @@ class Store:
                     " SELECT max(id) FROM reports WHERE task_id = ? AND attempt = ? AND kind = 'done')",
                     (task["id"], task["attempt"]),
                 )
-            self._move(task["id"], model.RUNNING)
-            self._set_turn(task, turn)
-            self._set_deadline(task, model.START_SECONDS if turn == model.STARTING else model.DONE_REPORT_SECONDS)
+            self._resume(task, turn)
+
+    def _resume(self, task: Mapping[str, Any], turn: str) -> None:
+        self._move(task["id"], model.RUNNING)
+        self._set_turn(task, turn)
+        self._set_deadline(task, model.START_SECONDS if turn == model.STARTING else model.DONE_REPORT_SECONDS)
 
     def take_question(self, seen: Mapping[str, Any], turn: str) -> None:
         with self._write():
@@ -590,15 +593,15 @@ class Store:
             self._settle_send(task, "unknown")
             self._raise_attention(task, reason, detail)
 
-    def import_report(self, seen: Mapping[str, Any], entry: Entry) -> None:
+    def import_report(self, task: Mapping[str, Any], entry: Entry) -> bool:
         with self._write():
-            task = self._expect(seen)
+            current = self.task(task["id"])
             key = (task["id"], task["attempt"], entry.name.encode("utf-8", "backslashreplace").decode())
             added = self._db.execute(
                 "INSERT OR IGNORE INTO imported_files (task_id, attempt, name) VALUES (?, ?, ?)", key
             )
             if added.rowcount == 0:
-                return
+                return False
             if entry.problem is not None:
                 self._notify_once(
                     task, model.REPORT_REJECTED, f"{entry.problem}。報告として扱わず、{self.home / 'rejected'} に移した"
@@ -608,14 +611,18 @@ class Store:
                     "UPDATE attempts SET turn_deadline = ? WHERE task_id = ? AND n = ? AND turn = 'starting'",
                     (self.now() + model.START_SECONDS, task["id"], task["attempt"]),
                 )
-            elif task["state"] in (model.VERIFYING, model.APPROVAL):
-                if entry.kind != model.DONE:
-                    self._add_report(task, entry, handled_at=self.now())
-                    self._notify(task, model.REPORT_LATE, entry.body)
+            elif current["state"] in model.ATTEMPT_OVER or current["attempt"] != task["attempt"]:
+                self._add_report(task, entry, handled_at=self.now())
+                self._notify(task, model.REPORT_LATE, entry.body)
+                return True
             else:
                 self._add_report(task, entry, handled_at=None)
+                if model.reopens(entry.kind, current["state"], current["reason"]):
+                    self._resume(task, model.RUNNING)
                 if entry.kind == model.DONE:
                     self._set_deadline(task, model.DONE_REPORT_SECONDS)
+                return True
+            return False
 
     def _add_report(self, task: Mapping[str, Any], entry: Entry, handled_at: Optional[float]) -> None:
         self._insert(
@@ -657,11 +664,15 @@ class Store:
         with self._write():
             self._move(self.check_approve(task_id)["id"], model.DONE)
 
+    def check_reject(self, task_id: str) -> sqlite3.Row:
+        task = self.task(task_id)
+        allowed = task["state"] == model.APPROVAL or task["reason"] == model.VERIFY_FAILED
+        self._require(task, allowed, "差し戻し")
+        return task
+
     def reject(self, task_id: str, body: str) -> None:
         with self._write():
-            task = self.task(task_id)
-            allowed = task["state"] == model.APPROVAL or task["reason"] == model.VERIFY_FAILED
-            self._require(task, allowed, "差し戻し")
+            task = self.check_reject(task_id)
             self._db.execute("UPDATE tasks SET rejections = 0 WHERE id = ?", (task_id,))
             self._move(task_id, model.RUNNING)
             self._queue_input(task, body)

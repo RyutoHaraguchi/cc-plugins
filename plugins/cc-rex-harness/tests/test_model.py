@@ -83,7 +83,6 @@ class Decide(unittest.TestCase):
             ("answered in the tab", dict(turn=ended, observed="working"), ("resume", running, None)),
             ("works on and on", dict(turn=running, observed="working", settled=True), ("resume", running, None)),
             ("works on with an answer left", dict(turn=running, observed="working", settled=True, queued_input=True), ("stay", running, None)),
-            ("finished on its own", dict(turn=running, observed="working", report="done"), ("resume", running, None)),
             ("gone", dict(turn=ended, observed="gone"), ("raise", ended, "exited")),
         ]
         for name, facts, expected in cases:
@@ -97,23 +96,36 @@ class Decide(unittest.TestCase):
             ("blocked", "done but still blocked", dict(turn=running, observed="blocked", report="done"), ("stay", running, None)),
             ("blocked", "done and quiet", dict(turn=running, observed="quiet", settled=True, report="done"), ("resume", ended, None)),
             ("blocked", "done and gone", dict(turn=running, observed="gone", report="done"), ("resume", ended, None)),
-            ("blocked", "asks", dict(turn=running, observed="blocked", report="ask"), ("resume", running, None)),
             ("blocked", "worked again", dict(turn=running, observed="working"), ("resume", running, None)),
             ("blocked", "trust confirmed", dict(turn=starting, observed="quiet", settled=True), ("resume", starting, None)),
             ("not_started", "late start", dict(turn=starting, observed="working"), ("resume", running, None)),
             ("not_started", "still nothing", dict(turn=starting, observed="quiet", settled=True), ("stay", starting, None)),
-            ("no_report", "late report", dict(turn=ended, observed="quiet", report="done"), ("resume", running, None)),
             ("no_report", "still quiet", dict(turn=ended, observed="quiet", settled=True), ("stay", ended, None)),
             ("no_report", "tab closed", dict(turn=ended, observed="gone"), ("raise", ended, "exited")),
             ("turn_open", "still working", dict(turn=running, observed="working", report="done"), ("stay", running, None)),
             ("turn_open", "turn over", dict(turn=running, observed="quiet", settled=True, report="done"), ("resume", ended, None)),
-            ("turn_open", "asks instead", dict(turn=running, observed="working", report="ask"), ("resume", running, None)),
             ("failed", "worked again", dict(turn=ended, observed="working"), ("stay", ended, None)),
-            ("failed", "reported again", dict(turn=ended, observed="quiet", report="done"), ("resume", running, None)),
         ]
         for reason, name, facts, expected in cases:
             with self.subTest(reason=reason, name=name):
                 self.assertEqual(tuple(decide(Situation(state=model.ATTENTION, reason=reason, **facts))), expected)
+
+
+class Reopens(unittest.TestCase):
+    def test_a_newer_report_reopens_everything_but_a_known_done(self):
+        for state, reason, reports in (
+            (model.RUNNING, None, set()),
+            (model.ASKING, None, {"done", "ask", "fail"}),
+            (model.VERIFYING, None, {"done", "ask", "fail"}),
+            (model.APPROVAL, None, {"done", "ask", "fail"}),
+            (model.ATTENTION, model.FAILED, {"done", "ask", "fail"}),
+            (model.ATTENTION, model.NO_REPORT, {"done", "ask", "fail"}),
+            (model.ATTENTION, model.BLOCKED, {"ask", "fail"}),
+            (model.ATTENTION, model.TURN_OPEN, {"ask", "fail"}),
+        ):
+            with self.subTest(state=state, reason=reason):
+                reopening = {report for report in ("done", "ask", "fail") if model.reopens(report, state, reason)}
+                self.assertEqual(reopening, reports)
 
 
 class FoldersOverlap(unittest.TestCase):

@@ -64,9 +64,19 @@ def observe_worker(store: Store, rex: Any, task: Mapping[str, Any]) -> model.Obs
     return rex.observe(block_id) if block_id else model.Observation(model.GONE)
 
 
+def import_reports(store: Store, task: Mapping[str, Any]) -> bool:
+    arrived = False
+    for entry in inbox.read(store.home, task["id"], task["attempt"]):
+        arrived |= store.import_report(task, entry)
+        inbox.discard(store.home, task["id"], task["attempt"], entry)
+    return arrived
+
+
 def close_worker(store: Store, rex: Any, task: Mapping[str, Any]) -> None:
     if not store.has_open_tab(task):
         return
+    inbox.close(store.home, task["id"], task["attempt"])
+    import_reports(store, task)
     inbox.remove(store.home, task["id"], task["attempt"])
     block_id = find_tab(store, rex, task)
     if block_id:
@@ -172,17 +182,11 @@ class Engine:
             if not verify.is_locked(wait_lock(self.store.home, run_id))
         }
 
-    def _import_reports(self, task: Mapping[str, Any]) -> None:
-        for entry in inbox.read(self.store.home, task["id"], task["attempt"]):
-            self.store.import_report(task, entry)
-            inbox.discard(self.store.home, task["id"], task["attempt"], entry)
-
     def _watch_finished_turn(self, task: Mapping[str, Any]) -> None:
         if self._observe(task).state in model.ACTIVE:
             self.store.resume(task, model.RUNNING)
             return
-        self._import_reports(task)
-        if task["state"] == model.VERIFYING:
+        if not import_reports(self.store, task) and task["state"] == model.VERIFYING:
             self._check_verification(task)
 
     def _check_verification(self, task: Mapping[str, Any]) -> None:
@@ -243,7 +247,8 @@ class Engine:
             return
         watched = task["state"] != model.ATTENTION or task["reason"] in model.RESUMES_ON
         observed = self._observe(task) if watched else model.Observation(model.QUIET)
-        self._import_reports(task)
+        if import_reports(self.store, task) and task["state"] != model.RUNNING:
+            return
         attempt = self.store.attempt(task["id"], task["attempt"])
         report = self.store.pending_report(task)
         deadline = attempt["turn_deadline"]

@@ -179,6 +179,65 @@ class Flow(CliCase):
         self.assertEqual(self.ok("approve", task_id)["state"], model.DONE)
         self.assertEqual(self.rex.tabs, {})
 
+    def reported(self, task_id):
+        return [(row["kind"], row["body"]) for row in self.store.reports(task_id)]
+
+    def send(self, task_id, kind, body):
+        self.assertEqual(self.rexh(kind, "--task", task_id, "--attempt", "1", body)[0], 0)
+
+    def test_a_report_that_arrived_meanwhile_comes_before_the_decision(self):
+        cases = {
+            ("done", "fail"): (["approve"], ["reject", "直す"]),
+            ("done", "ask"): (["approve"], ["reject", "直す"]),
+            ("done", "done"): (["approve"], ["reject", "直す"]),
+            ("fail", "done"): (["retry"],),
+        }
+        for (first, second), commands in cases.items():
+            for command in commands:
+                with self.subTest(first=first, second=second, command=command[0]):
+                    task_id = self.add("--read-only")
+                    self.wait(self.tell(task_id, first, "一つ目"))
+                    self.send(task_id, second, "二つ目")
+                    self.assertEqual(self.rexh(command[0], task_id, *command[1:])[0], 3)
+                    self.assertIn("wait", self.err)
+                    self.assertEqual(self.rexh(command[0], task_id, *command[1:])[0], 3)
+                    self.assertEqual(self.reported(task_id), [(first, "一つ目"), (second, "二つ目")])
+                    told = {"fail": model.FAILED, "ask": model.ASK, "done": model.APPROVAL}[second]
+                    self.assertEqual([(n["kind"], n["body"]) for n in self.wait()["notices"]], [(told, "二つ目")])
+                    self.ok("cancel", task_id)
+
+    def test_a_report_accepted_during_the_command_is_recorded_and_told(self):
+        for command, before, state in (
+            (["approve"], "done", model.DONE),
+            (["retry"], "fail", model.WAITING),
+            (["cancel"], "done", model.CANCELLED),
+        ):
+            with self.subTest(command[0]):
+                task_id = self.add("--read-only")
+                self.wait(self.tell(task_id, before))
+                original = self.store.__class__._move
+
+                def report_first(store, *args, original=original, task_id=task_id):
+                    original(store, *args)
+                    inbox.write(self.store.home, task_id, 1, "fail", "壊した")
+
+                with mock.patch.object(self.store.__class__, "_move", report_first):
+                    self.assertEqual(self.ok(*command, task_id)["state"], state)
+                self.assertEqual(self.reported(task_id)[-1], ("fail", "壊した"))
+                told = [(n["task"], n["kind"], n["body"]) for n in self.wait()["notices"]]
+                self.assertEqual(told, [(task_id, model.REPORT_LATE, "壊した")])
+                if state == model.WAITING:
+                    self.ok("cancel", task_id)
+
+    def test_cancel_records_what_the_worker_had_reported(self):
+        task_id = self.add()
+        self.engine.tick()
+        self.send(task_id, "done", "できた")
+        self.assertEqual(self.ok("cancel", task_id)["state"], model.CANCELLED)
+        self.assertEqual(self.reported(task_id), [("done", "できた")])
+        self.assertEqual([n["kind"] for n in self.wait()["notices"]], [model.REPORT_LATE])
+        self.assertEqual(self.wait()["outcome"], "all_done")
+
     def test_cancel_closes_the_tab_and_strands_dependents(self):
         first = self.add(name="first")
         second = self.add("--after", first, name="second")

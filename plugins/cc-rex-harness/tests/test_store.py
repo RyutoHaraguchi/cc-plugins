@@ -107,33 +107,39 @@ class Claims(StoreCase):
 
 
 class Reports(StoreCase):
-    def test_repeated_done_is_ignored_once_the_turn_was_taken(self):
-        task_id = self.add_task(verify="true")
-        self.launch(task_id)
-        self.import_report(task_id)
-        self.store.finish_turn(self.store.task(task_id))
-        self.import_report(task_id)
-        self.assertEqual((len(self.store.reports(task_id)), self.notices()), (1, []))
+    def test_a_report_after_the_turn_was_taken_reopens_the_task(self):
+        for verify in ("true", None):
+            for kind in ("done", "ask", "fail"):
+                with self.subTest(verify=verify, kind=kind):
+                    task_id = self.add_task(verify=verify, edits=False)
+                    self.launch(task_id)
+                    self.import_report(task_id)
+                    self.store.finish_turn(self.store.task(task_id))
+                    self.import_report(task_id, kind, "新しい")
+                    self.assertEqual(self.state(task_id), model.RUNNING)
+                    self.assertEqual(self.store.pending_report(self.store.task(task_id))["body"], "新しい")
 
-    def test_a_question_after_the_turn_was_taken_is_not_lost(self):
-        task_id = self.add_task(verify="true")
-        self.launch(task_id)
-        self.import_report(task_id)
-        self.store.finish_turn(self.store.task(task_id))
-        self.import_report(task_id, "ask", "もう一点")
-        self.import_report(task_id, "fail", "データを消した")
-        late = [(row["kind"], row["body"]) for row in self.store.undelivered_notices(self.run_id)]
-        self.assertEqual(late, [(model.REPORT_LATE, "もう一点"), (model.REPORT_LATE, "データを消した")])
-        self.assertIsNone(self.store.pending_report(self.store.task(task_id)))
-
-    def test_import_from_an_outdated_view_is_refused(self):
+    def test_a_report_to_a_task_that_is_over_is_recorded_and_told(self):
         task_id = self.add_task()
         self.launch(task_id)
-        seen = self.store.task(task_id)
         self.store.cancel(task_id)
-        with self.assertRaises(Stale):
-            self.store.import_report(seen, inbox.Entry("1.json", "done", "x"))
-        self.assertEqual(self.store.reports(task_id), [])
+        self.import_report(task_id, "done", "x")
+        self.assertEqual([row["body"] for row in self.store.reports(task_id)], ["x"])
+        self.assertEqual(self.notices(), [(task_id, model.REPORT_LATE)])
+        self.assertEqual(self.state(task_id), model.CANCELLED)
+
+    def test_a_report_of_an_earlier_attempt_does_not_touch_the_current_one(self):
+        task_id = self.add_task()
+        self.launch(task_id)
+        earlier = self.store.task(task_id)
+        self.store.raise_attention(earlier, model.EXITED, "")
+        self.store.retry(self.store.task(task_id), None)
+        self.close_tab(task_id)
+        self.launch(task_id)
+        self.store.import_report(earlier, inbox.Entry("1.json", "done", "前の試行"))
+        self.assertEqual([(row["attempt"], row["body"]) for row in self.store.reports(task_id)], [(1, "前の試行")])
+        self.assertIsNone(self.store.pending_report(self.store.task(task_id)))
+        self.assertEqual(self.notices(), [(task_id, model.EXITED), (task_id, model.REPORT_LATE)])
 
 
 class Dependencies(StoreCase):

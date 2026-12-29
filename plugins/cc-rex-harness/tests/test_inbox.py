@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from unittest import mock
 
 from support import Crash, EngineCase
 
@@ -16,6 +17,9 @@ class InboxCase(EngineCase):
         self.task_id = self.add_task(verify="make test")
         self.drive()
         self.work(self.task_id)
+
+    def _crash(self, *_):
+        raise Crash
 
     def drop(self, name, data):
         path = self.inbox(self.task_id) / name
@@ -151,9 +155,6 @@ class Import(InboxCase):
         self.assertEqual(sorted(kind for _, kind in self.notices()), [model.ASK, model.REPORT_REJECTED])
         self.assertEqual(os.listdir(self.inbox(self.task_id)), [])
 
-    def _crash(self, *_):
-        raise Crash
-
     def test_the_last_report_of_a_turn_decides(self):
         self.report(self.task_id)
         self.report(self.task_id, "fail", "やはり無理")
@@ -183,6 +184,23 @@ class Lifetime(InboxCase):
         self.report(self.task_id)
         self.assertEqual(len(os.listdir(self.inbox(self.task_id))), 1)
 
+    def test_a_report_survives_a_crash_while_the_inbox_is_being_removed(self):
+        for function in ("read", "discard", "remove"):
+            with self.subTest(function):
+                task_id = self.add_task(edits=False)
+                self.drive()
+                self.report(task_id, "fail", "壊した")
+                self.store.cancel(task_id)
+                with mock.patch.object(inbox, function, self._crash), self.assertRaises(Crash):
+                    close_worker(self.store, self.rex, self.store.task(task_id))
+                with self.assertRaises(inbox.Closed):
+                    self.report(task_id, "done", "遅い")
+                self.engine = self.start_engine()
+                self.drive(2)
+                self.assertEqual([row["body"] for row in self.store.reports(task_id)], ["壊した"])
+                self.assertEqual(self.deliver(), [(task_id, model.REPORT_LATE)])
+        self.assertEqual(os.listdir(self.store.home / "inbox"), [f"{self.task_id}-1"])
+
     def test_removal_leaves_nothing_and_does_not_follow_a_replaced_folder(self):
         outside = self.root / "outside"
         outside.mkdir()
@@ -191,8 +209,8 @@ class Lifetime(InboxCase):
         folder.rmdir()
         folder.symlink_to(outside)
         self.assertEqual(list(inbox.read(self.store.home, self.task_id, 1)), [])
-        inbox.remove(self.store.home, self.task_id, 1)
-        inbox.remove(self.store.home, self.task_id, 1)
+        for _ in range(2):
+            close_worker(self.store, self.rex, self.store.task(self.task_id))
         self.assertEqual(os.listdir(outside), ["kept"])
         self.assertEqual(os.listdir(self.store.home / "inbox"), [])
 

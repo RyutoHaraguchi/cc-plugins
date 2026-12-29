@@ -30,7 +30,7 @@ HINTS = {
     model.VERIFY_FAILED: "rexh reject {id} '<直し方>'、rexh retry {id}、rexh cancel {id} のどれか",
     model.DEPENDENCY_CANCELLED: "rexh cancel {id}（必要なら依存先を変えて登録し直す）",
     model.REPORT_REJECTED: "タブ「{name}」で worker の様子を確かめる",
-    model.REPORT_LATE: "rexh show {id} とタブ「{name}」を見て、対応が要るか判断する",
+    model.REPORT_LATE: "rexh show {id} を見て、対応が要るか判断する",
 }
 DEFAULT_HINT = "rexh show {id} とタブ「{name}」を見て、rexh retry {id} か rexh cancel {id}"
 
@@ -398,6 +398,11 @@ def _close_tab(ctx: Context, task: Mapping[str, Any]) -> None:
         print(f"rexh: worker のタブをまだ閉じていません。次の wait が閉じます（{error}）", file=sys.stderr)
 
 
+def _take_reports_first(ctx: Context, task: Mapping[str, Any]) -> None:
+    if task["attempt"] and engine.import_reports(ctx.store, task):
+        raise Conflict(f"task {task['id']} に新しい報告が届いていました。wait を動かすと、その報告から扱います")
+
+
 def _answer(ctx: Context, args: argparse.Namespace) -> None:
     ctx.store.answer(args.task, prompt.answer(_text(args)))
     _confirm(ctx, args.task, "への回答を記録しました。wait が worker に届けます")
@@ -409,18 +414,22 @@ def _approve(ctx: Context, args: argparse.Namespace) -> None:
         raise Conflict(
             f"task {task['id']} の worker がまだ動いています。wait を動かすと、ターンが終わってからもう一度承認を求めます"
         )
+    _take_reports_first(ctx, task)
     ctx.store.approve(args.task)
     _close_tab(ctx, task)
     _confirm(ctx, args.task, "を承認しました")
 
 
 def _reject(ctx: Context, args: argparse.Namespace) -> None:
-    ctx.store.reject(args.task, prompt.rejection(_text(args)))
+    text = prompt.rejection(_text(args))
+    _take_reports_first(ctx, ctx.store.check_reject(args.task))
+    ctx.store.reject(args.task, text)
     _confirm(ctx, args.task, "を差し戻しました。wait が worker に届けます")
 
 
 def _retry(ctx: Context, args: argparse.Namespace) -> None:
     task = ctx.store.check_retry(args.task)
+    _take_reports_first(ctx, task)
     unsent = [
         row["body"]
         for row in ctx.store.inputs(task["id"])
