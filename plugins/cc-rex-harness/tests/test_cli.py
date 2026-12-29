@@ -250,6 +250,25 @@ class Flow(CliCase):
                 self.assertEqual([n["body"] for n in self.wait()["notices"]], [] if told else ["二つ目"])
                 self.ok("answer", task_id, "はい")
 
+    def test_text_read_from_stdin_belongs_to_the_request_shown_before_it(self):
+        for command, kind in (("answer", "ask"), ("reject", "done")):
+            with self.subTest(command):
+                self.run_id = self.add_run()
+                self.engine = self.start_engine()
+                task_id = self.add("--read-only")
+                self.wait(self.tell(task_id, kind, "一つ目"))
+                state = self.state(task_id)
+
+                def type_slowly(task_id=task_id, kind=kind):
+                    self.tell(task_id, kind, "二つ目")()
+                    self.assertEqual([n["body"] for n in self.wait()["notices"]], ["二つ目"])
+                    return "一つ目への返事"
+
+                with mock.patch.object(cli, "_read", lambda path, type_slowly=type_slowly: type_slowly()):
+                    self.assertEqual(self.rexh(command, task_id, "--file", "-")[0], 3)
+                self.assertEqual(self.state(task_id), state)
+                self.assertEqual(len(self.store.inputs(task_id)), 0)
+
     def test_a_request_not_yet_delivered_cannot_be_decided(self):
         approval, failing = self.add("--read-only"), self.add("--read-only", "--verify", "make test")
         self.exit_codes = [1, 1, 1]

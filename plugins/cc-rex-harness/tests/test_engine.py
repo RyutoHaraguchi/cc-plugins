@@ -735,6 +735,28 @@ class ReportsNeverTold(EngineCase):
         self.store.retry(self.store.task(task_id), None)
         self.assertEqual(self.late(task_id), ["できた"])
 
+    def test_a_report_imported_during_the_decision_is_not_mistaken_for_the_one_decided_on(self):
+        for kind, action in (("fail", "raise_attention"), ("ask", "take_question"), ("done", "finish_turn")):
+            with self.subTest(kind):
+                task_id = self.start()
+                self.report(task_id, kind, "一つ目")
+                self.tab(task_id).state = model.QUIET
+                original = getattr(self.store, action)
+
+                def import_first(*args, task_id=task_id, original=original):
+                    if len(self.store.reports(task_id)) == 1:
+                        self.import_report(task_id, "fail", "二つ目")
+                    return original(*args)
+
+                with mock.patch.object(self.store, action, side_effect=import_first) as decided:
+                    self.drive(8)
+                self.assertTrue(decided.called)
+                self.drive(8)
+                self.assertEqual(self.state(task_id), (model.ATTENTION, model.FAILED))
+                self.assertEqual(self.store.undelivered_notices(self.run_id)[-1]["body"], "二つ目")
+                self.store.cancel(task_id)
+                self.assertEqual(self.late(task_id), ["一つ目"])
+
     def test_reports_overtaken_by_a_newer_one_are_told_at_completion(self):
         for verify in (None, "make test"):
             with self.subTest(verify=verify):

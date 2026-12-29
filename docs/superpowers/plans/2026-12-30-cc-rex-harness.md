@@ -41,7 +41,7 @@ Python 3.9 以上（/usr/bin/python3 で動くこと）。外部パッケージ�
 | 表 | 主な列 |
 |---|---|
 | runs | id, name, cwd, env（渡す環境変数）, session_id（rex のセッション）, created_at |
-| tasks | id, run_id, name, spec, agent, model, style, edits, workspace（絶対パス）, branch / base（専用 worktree のときだけ）, prepare, verify, verify_timeout, state, reason, rejections, attempt |
+| tasks | id, run_id, name, spec, agent, model, style, edits, workspace（絶対パス）, branch / base（専用 worktree のときだけ）, prepare, verify, verify_timeout, state, reason, last_report, rejections, attempt |
 | deps | task_id, depends_on, notice_id, integrated_at |
 | attempts | task_id, n, block_id, agent_session_id, turn（starting / running / ended）, turn_deadline, launched_at |
 | reports | id, task_id, attempt, kind（done / ask / fail）, body, handled_at, told_at |
@@ -74,6 +74,7 @@ Python 3.9 以上（/usr/bin/python3 で動くこと）。外部パッケージ�
 
 - `verifying` と `approval` でもタブを見る。作業が再開したら検証を止めて `running` に戻す。先の `done` は有効で、ターンが終われば検証か承認をやり直す。worker が動いている間の `approve` は終了コード 3。
 - `blocked` は `done` の報告では解除しない。
+- 状態を決めた後に新しい報告が取り込まれていたら、その決定は使わず、次の周回で決め直す。
 - `answer`、`approve`、`reject` は、`wait` が main に届けた最新の依頼にだけ効く。新しい依頼があれば終了コード 3。
 - 試行が終わるとき（`cancel`、`retry`、完了）、main に伝えていない報告は、同じトランザクションで `report_late` の通知にする。検証が合否を決めた `done` は除く。
 - `worktree rm` は、消す前に `.removed-<名前>` へ移す。途中で止まったら、もう一度実行すると続きを片付ける。移した先に作業の跡があるか、未完了のタスクが使っていれば、消さずに場所を示す。移した先は `task add` で登録できない。フォルダがなく git の登録だけが残っていれば、登録を消して終わる。

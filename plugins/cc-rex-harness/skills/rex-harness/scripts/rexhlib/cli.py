@@ -416,8 +416,8 @@ def _take_reports_first(ctx: Context, task: Mapping[str, Any]) -> None:
 
 
 def _answer(ctx: Context, args: argparse.Namespace) -> None:
-    text = prompt.answer(_text(args))
     request = ctx.store.check_answer(args.task)
+    text = prompt.answer(_text(args))
     _take_reports_first(ctx, ctx.store.task(args.task))
     ctx.store.answer(request, text)
     _confirm(ctx, args.task, "への回答を記録しました。wait が worker に届けます")
@@ -436,8 +436,8 @@ def _approve(ctx: Context, args: argparse.Namespace) -> None:
 
 
 def _reject(ctx: Context, args: argparse.Namespace) -> None:
-    text = prompt.rejection(_text(args))
     request = ctx.store.check_reject(args.task)
+    text = prompt.rejection(_text(args))
     _take_reports_first(ctx, ctx.store.task(args.task))
     ctx.store.reject(request, text)
     _confirm(ctx, args.task, "を差し戻しました。wait が worker に届けます")

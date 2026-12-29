@@ -42,6 +42,7 @@ CREATE TABLE tasks (
   reason TEXT,
   detail TEXT,
   note TEXT,
+  last_report INTEGER,
   rejections INTEGER NOT NULL DEFAULT 0,
   attempt INTEGER NOT NULL DEFAULT 0,
   created_at REAL NOT NULL,
@@ -372,7 +373,7 @@ class Store:
 
     def _expect(self, seen: Mapping[str, Any]) -> sqlite3.Row:
         current = self.task(seen["id"])
-        if any(current[key] != seen[key] for key in ("state", "reason", "attempt")):
+        if any(current[key] != seen[key] for key in ("state", "reason", "attempt", "last_report")):
             raise Stale(seen["id"])
         return current
 
@@ -650,7 +651,7 @@ class Store:
             return False
 
     def _add_report(self, task: Mapping[str, Any], entry: Entry) -> None:
-        self._insert(
+        report = self._insert(
             "reports",
             task_id=task["id"],
             attempt=task["attempt"],
@@ -658,6 +659,7 @@ class Store:
             body=entry.body,
             created_at=self.now(),
         )
+        self._db.execute("UPDATE tasks SET last_report = ? WHERE id = ?", (report, task["id"]))
 
     def _notify_once(self, task: Mapping[str, Any], kind: str, body: str) -> None:
         waiting = self._one(
