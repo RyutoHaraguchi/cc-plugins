@@ -57,6 +57,8 @@ Python 3.9 以上（/usr/bin/python3 で動くこと）。外部パッケージ�
 
 ## 守る不変条件
 
+- **worker は台帳に書かない。** 書けるのは試行ごとの `inbox/<task>-<attempt>/` だけ。`rexh done|fail|ask` は、そこへ報告を 1 件 1 ファイルで書く（一時ファイルに書いてから名前を変える）。台帳は開かない。`wait` が種類と大きさを確かめてから台帳に取り込む。worker が検証コマンドなどを書き換え、サンドボックスの外で実行させるのを防ぐため。
+- **古い試行の inbox は消す。** `retry`、`cancel`、完了のときに消し、フォルダがなければ `rexh done` などは終了コード 3 で失敗する。
 - **編集権は状態から導く。** 別のロックは作らない。`edits` のタスクが、同じ workspace で `launching` から `attention` までの状態にあれば、その workspace は使用中。判定と `launching` への変更は同じトランザクションで行い、run をまたいで調べる。パスは realpath で比べる。
 - **起動は 1 試行につき 1 回。** `launching` と試行番号を記録してから rex を呼び、block_id を記録する。途中で落ちて block_id がなければ、タブのラベル `rexh:<task>:<attempt>` で探す。見つかれば引き継ぎ、見つからなければ `attention`。
 - **入力の送信は多くても 1 回。** `sending` を記録してから送る。`sending` のまま再開したら `attention`。worker のターンが終わっているときだけ送る。
@@ -114,7 +116,7 @@ rexh done|fail|ask --task T --attempt N (TEXT | --file F)
 
 - `rex run --focus=false --keep-open --json --label rexh:<task>:<attempt> -c <workspace> -s <session>` を使う。
 - claude は `claude --permission-mode auto --session-id <uuid> [--model M] <prompt>`。
-- codex は `codex --approve-for-me --add-dir <REXH_HOME> [--model M] <prompt>`。
+- codex は `codex --approve-for-me --add-dir <その試行の inbox> [--model M] <prompt>`。台帳のフォルダは渡さない。
 - `CLAUDE_CONFIG_DIR` と `CODEX_HOME` は、run の作成時に設定されていた場合だけ `--env` で渡す。
 - 依頼文は `prompts/` にも保存する。
 - テスト用に `REXH_AGENT_CMD_CLAUDE` / `REXH_AGENT_CMD_CODEX` で実行ファイルを差し替えられる。

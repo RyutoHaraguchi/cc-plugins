@@ -39,6 +39,14 @@
       "version": "0.2.0",
       "keywords": ["design-doc", "basic-design", "artifact", "review", "documentation"],
       "category": "productivity"
+    },
+    {
+      "name": "cc-rex-harness",
+      "description": "rex のタブで claude / codex の worker を動かし、依存関係・検証・質問と回答・後片付けを main の agent が指揮する",
+      "source": "./plugins/cc-rex-harness",
+      "version": "0.1.0",
+      "keywords": ["rex", "orchestration", "worker", "codex", "worktree"],
+      "category": "productivity"
     }
   ]
 }
