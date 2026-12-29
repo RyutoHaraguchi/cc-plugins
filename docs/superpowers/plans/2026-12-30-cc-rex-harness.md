@@ -42,7 +42,7 @@ Python 3.9 以上（/usr/bin/python3 で動くこと）。外部パッケージ�
 |---|---|
 | runs | id, name, cwd, env（渡す環境変数）, session_id（rex のセッション）, created_at |
 | tasks | id, run_id, name, spec, agent, model, style, edits, workspace（絶対パス）, branch / base（専用 worktree のときだけ）, prepare, verify, verify_timeout, state, reason, rejections, attempt |
-| deps | task_id, depends_on, integrated_at |
+| deps | task_id, depends_on, notice_id, integrated_at |
 | attempts | task_id, n, block_id, agent_session_id, turn（starting / running / ended）, turn_deadline, launched_at |
 | reports | id, task_id, attempt, kind（done / ask / fail）, body, handled_at |
 | outbox | id, task_id, attempt, body, state（queued / sending / sent） |
@@ -58,12 +58,12 @@ Python 3.9 以上（/usr/bin/python3 で動くこと）。外部パッケージ�
 ## 守る不変条件
 
 - **worker は台帳に書かない。** 書けるのは試行ごとの `inbox/<task>-<attempt>/` だけ。`rexh done|fail|ask` は、そこへ報告を 1 件 1 ファイルで書く（一時ファイルに書いてから名前を変える）。台帳は開かない。`wait` が種類と大きさを確かめてから台帳に取り込む。worker が検証コマンドなどを書き換え、サンドボックスの外で実行させるのを防ぐため。
-- **古い試行の inbox は消す。** `retry`、`cancel`、完了のときに消し、フォルダがなければ `rexh done` などは終了コード 3 で失敗する。
+- **古い試行の inbox は、残りを取り込んでから消す。** `retry`、`cancel`、完了のときに閉じ、終わった試行の報告も履歴に残して通知する。フォルダがなければ `rexh done` などは終了コード 3 で失敗する。
 - **編集権は状態から導く。** 別のロックは作らない。`edits` のタスクが、同じ workspace で `launching` から `attention` までの状態にあれば、その workspace は使用中。判定と `launching` への変更は同じトランザクションで行い、run をまたいで調べる。パスは realpath で比べる。
 - **起動は 1 試行につき 1 回。** `launching` と試行番号を記録してから rex を呼び、block_id を記録する。途中で落ちて block_id がなければ、タブのラベル `rexh:<task>:<attempt>` で探す。見つかれば引き継ぎ、見つからなければ `attention`。
 - **入力の送信は多くても 1 回。** `sending` を記録してから送る。`sending` のまま再開したら `attention`。worker のターンが終わっているときだけ送る。
-- **報告は現在の試行だけ受け付ける。** 古い試行の報告は終了コード 3 で拒否する。`verifying` 以降の重複した `done` は成功扱いで無視する。
-- **検証は worker のターンが終わってから。** 子プロセスを別セッションで起動し、`wait` が終了しても続ける。子が `locks/verify.lock` を flock で取り、制限時間を守り、結果を台帳に書く。時間切れでは孫まで含めて止める。子が結果なしで消えていたら、もう一度検証する。待ち時間は制限時間に含めない。
+- **報告は現在の試行だけ受け付ける。** 古い試行の報告は終了コード 3 で拒否する。`asking`、`verifying`、`approval`、`attention` に新しい報告が届いたら `running` に戻して扱う。
+- **検証は worker のターンが終わってから。** 子プロセスを別セッションで起動し、`wait` が終了しても続ける。子が `locks/verify.lock` を flock で取り、制限時間を守り、結果を台帳に書く。時間切れでは孫まで含めて止める。検証コマンドは、プロセスを台帳に記録してから走らせる。子が結果なしで消えていたら、もう一度検証する。待ち時間は制限時間に含めない。
 - **`wait` は run ごとに 1 つ。** `locks/wait-<run>.lock` を flock で取る。取れなければ終了コード 4。
 - **通知は届くまで消さない。** 出力してから `delivered_at` を書く。
 - **フォルダは、完了した worker のタブが閉じ、検証のプロセスが止まるまで空かない。**
@@ -114,17 +114,17 @@ rexh approve TASK
 rexh reject TASK (TEXT | --file F)
 rexh retry TASK [--note TEXT]
 rexh cancel TASK
-rexh integrated TASK [--into TASK]...   省略時はまだ始まっていない後続すべて
-rexh worktree rm TASK
+rexh integrated TASK [--into TASK]...   省略時は、通知が届いた、まだ始まっていない後続すべて
+rexh worktree rm TASK [--discard-ignored]
 rexh done|fail|ask --task T --attempt N (TEXT | --file F)
 ```
 
 - 編集するタスクが既定。調査やレビューは `--read-only`。
 - worktree の場所は `<リポジトリの親>/<リポジトリ名>.rexh/<branch>`。`--worktree` に同じ run の別タスクと同じ branch を渡すと、同じ worktree を使う。
-- `worktree rm` は、未コミットの変更があるとき、または branch のコミットが run の cwd の HEAD に含まれないときに拒否する。強制する引数は作らない。branch は消さない。
+- `worktree rm` は、未コミットの変更があるとき、または branch のコミットが run の cwd の HEAD に含まれないときに拒否する。無視対象のファイルがあるときは一覧を出して拒否し、`--discard-ignored` を付けたときだけ消す。ほかの拒否を外す引数は作らない。branch は消さない。
 - `reject` は `approval` だけでなく、検証に 3 回落ちた `attention` にも使える。差し戻しの回数を 0 に戻す。
 - `cancel` は worker のタブを閉じ、`waiting` の後続を `attention`（理由 `dependency_cancelled`）にする。
-- `retry` は先に `waiting` へ戻し、前のタブが閉じるまで新しい worker を起動しない。閉じられなければ `wait` が続きを行う。`dependency_cancelled` には使えない。
+- `retry` は先に `waiting` へ戻し、前のタブが閉じ、前の検証が止まるまで新しい worker を起動しない。閉じられなければ `wait` が続きを行う。`dependency_cancelled` には使えない。
 
 ## worker の起動
 
