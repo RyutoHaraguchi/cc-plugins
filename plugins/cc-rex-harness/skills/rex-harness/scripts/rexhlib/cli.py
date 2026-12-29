@@ -375,8 +375,13 @@ def _answer(ctx: Context, args: argparse.Namespace) -> None:
 
 
 def _approve(ctx: Context, args: argparse.Namespace) -> None:
+    task = ctx.store.check_approve(args.task)
+    if engine.observe_worker(ctx.store, ctx.rex, task).state in model.ACTIVE:
+        raise Conflict(
+            f"task {task['id']} の worker がまだ動いています。wait を動かすと、ターンが終わってからもう一度承認を求めます"
+        )
     ctx.store.approve(args.task)
-    inbox.remove(ctx.store.home, args.task, ctx.store.task(args.task)["attempt"])
+    inbox.remove(ctx.store.home, task["id"], task["attempt"])
     _confirm(ctx, args.task, "を承認しました")
 
 

@@ -46,6 +46,16 @@ def agent_command(task: Mapping[str, Any], attempt: Mapping[str, Any], reports: 
     return [*command, text]
 
 
+def observe_worker(store: Store, rex: Any, task: Mapping[str, Any]) -> model.Observation:
+    block_id = store.attempt(task["id"], task["attempt"])["block_id"]
+    if block_id is None:
+        block_id = rex.find(model.worker_label(task["id"], task["attempt"]))
+        if block_id is None:
+            return model.Observation(model.GONE)
+        store.record_block(task, block_id)
+    return rex.observe(block_id)
+
+
 def close_worker(store: Store, rex: Any, task: Mapping[str, Any]) -> None:
     if not task["attempt"]:
         return
@@ -78,7 +88,7 @@ class Engine:
         self.spawn = spawn
         self.is_running = is_running
         self.find_agent_session = find_agent_session
-        self.quiet_since: dict[tuple[str, int], float] = {}
+        self.observed: dict[tuple[str, int], tuple[str, float]] = {}
         self.rex_failing_since: Optional[float] = None
         self.rex_error = ""
 
@@ -92,14 +102,15 @@ class Engine:
 
     def outcome(self) -> Optional[Outcome]:
         notices = self.store.undelivered_notices(self.run_id)
+        tasks = self.store.tasks(self.run_id)
         if notices:
-            others_progress = any(self._can_progress(task) for task in self.store.tasks(self.run_id))
+            asked = {notice["task_id"] for notice in notices if notice["kind"] == model.ASK}
+            others_progress = any(self._can_progress(task) for task in tasks if task["id"] not in asked)
             return Outcome(NOTICES, notices, others_progress=others_progress)
         if self.rex_failing_since is not None:
             if self.clock.now() - self.rex_failing_since >= REX_FAILURE_SECONDS:
                 return Outcome(REX_UNAVAILABLE, error=self.rex_error)
             return None
-        tasks = self.store.tasks(self.run_id)
         if tasks and all(task["state"] in model.FINAL for task in tasks):
             return Outcome(ALL_DONE)
         return None if any(self._can_progress(task) for task in tasks) else Outcome(STALLED)
@@ -107,6 +118,8 @@ class Engine:
     def _can_progress(self, task: Mapping[str, Any]) -> bool:
         if task["state"] in model.PROGRESSING:
             return True
+        if task["state"] == model.ASKING:
+            return self._last_observed(task)[0] == model.WORKING
         if task["state"] != model.WAITING or self.store.unmet_dependencies(task):
             return False
         return all(holder["state"] not in model.NEEDS_MAIN for holder in self.store.folder_holders(task))
@@ -127,8 +140,7 @@ class Engine:
         self.rex_error = failures[0] if failures else ""
 
     def _steps(self) -> Iterator[tuple[Callable[[Any], None], Any]]:
-        yield from ((self._import_reports, task) for task in self._tasks(model.VERIFYING, model.APPROVAL))
-        yield from ((self._check_verification, task) for task in self._tasks(model.VERIFYING))
+        yield from ((self._watch_finished_turn, task) for task in self._tasks(model.VERIFYING, model.APPROVAL))
         yield from ((self._reap_verification, row) for row in self.store.unfinished_verifications())
         yield from ((self._recover_launch, task) for task in self._tasks(model.LAUNCHING))
         yield from ((self._follow, task) for task in self._tasks(model.RUNNING, model.ASKING, model.ATTENTION))
@@ -143,6 +155,14 @@ class Engine:
         for entry in inbox.read(self.store.home, task["id"], task["attempt"]):
             self.store.import_report(task, entry)
             inbox.discard(self.store.home, task["id"], task["attempt"], entry)
+
+    def _watch_finished_turn(self, task: Mapping[str, Any]) -> None:
+        if self._observe(task).state in model.ACTIVE:
+            self.store.resume(task, model.RUNNING)
+            return
+        self._import_reports(task)
+        if task["state"] == model.VERIFYING:
+            self._check_verification(task)
 
     def _check_verification(self, task: Mapping[str, Any]) -> None:
         verification = self.store.current_verification(task)
@@ -196,54 +216,44 @@ class Engine:
             )
             return
         watched = task["state"] != model.ATTENTION or task["reason"] in model.RESUMES_ON
-        block_id = self._locate(task) if watched else None
-        observed = self._observe(block_id) if watched else model.Observation(model.QUIET)
+        observed = self._observe(task) if watched else model.Observation(model.QUIET)
         self._import_reports(task)
         attempt = self.store.attempt(task["id"], task["attempt"])
         if observed.state == model.GONE and self._is_closing(attempt):
             return
         report = self.store.pending_report(task)
-        now = self.clock.now()
+        deadline = attempt["turn_deadline"]
         decision = model.decide(
             model.Situation(
                 state=task["state"],
                 reason=task["reason"],
                 turn=attempt["turn"],
                 observed=observed.state,
-                settled=self._is_settled(task, observed, report),
-                overdue=attempt["turn_deadline"] is not None and now >= attempt["turn_deadline"],
+                settled=watched and self._is_settled(task, report),
+                overdue=deadline is not None and self.clock.now() >= deadline,
                 report=report["kind"] if report else None,
-                report_age=now - report["created_at"] if report else 0,
                 queued_input=self.store.has_input(task, "queued"),
             )
         )
         self._apply(task, attempt, decision, observed, report)
 
-    def _locate(self, task: Mapping[str, Any]) -> Optional[str]:
-        block_id = self.store.attempt(task["id"], task["attempt"])["block_id"]
-        if block_id is None:
-            block_id = self.rex.find(model.worker_label(task["id"], task["attempt"]))
-            if block_id is not None:
-                self.store.record_block(task, block_id)
-        return block_id
+    def _observe(self, task: Mapping[str, Any]) -> model.Observation:
+        observed = observe_worker(self.store, self.rex, task)
+        if self._last_observed(task)[0] != observed.state:
+            self.observed[task["id"], task["attempt"]] = (observed.state, self.clock.now())
+        return observed
 
-    def _observe(self, block_id: Optional[str]) -> model.Observation:
-        return self.rex.observe(block_id) if block_id else model.Observation(model.GONE)
+    def _last_observed(self, task: Mapping[str, Any]) -> tuple[str, float]:
+        return self.observed.get((task["id"], task["attempt"]), ("", 0.0))
 
     def _is_closing(self, attempt: Mapping[str, Any]) -> bool:
         return attempt["closing_at"] is not None and self.clock.now() - attempt["closing_at"] < CLOSING_SECONDS
 
-    def _is_settled(
-        self, task: Mapping[str, Any], observed: model.Observation, report: Optional[Mapping[str, Any]]
-    ) -> bool:
-        key = (task["id"], task["attempt"])
-        if observed.state != model.QUIET:
-            self.quiet_since.pop(key, None)
-            return False
-        since = self.quiet_since.setdefault(key, self.clock.now())
+    def _is_settled(self, task: Mapping[str, Any], report: Optional[Mapping[str, Any]]) -> bool:
+        state, since = self._last_observed(task)
         if report:
             since = max(since, report["created_at"])
-        return self.clock.now() - since >= model.QUIET_SECONDS
+        return self.clock.now() - since >= model.SETTLE_SECONDS.get(state, 0)
 
     def _apply(
         self,

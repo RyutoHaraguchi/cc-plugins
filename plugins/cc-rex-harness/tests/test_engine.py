@@ -111,6 +111,13 @@ class Turns(EngineCase):
         self.rest(task_id)
         self.assertEqual(self.state(task_id), model.DONE)
 
+    def test_a_report_at_the_last_moment_beats_the_start_deadline(self):
+        task_id = self.start()
+        self.drive(58)
+        self.report(task_id)
+        self.drive(8)
+        self.assertEqual((self.state(task_id), self.notices()), (model.DONE, []))
+
     def test_ending_without_a_report_then_reporting_late(self):
         task_id = self.start()
         self.work(task_id)
@@ -173,6 +180,22 @@ class Blocked(EngineCase):
         self.drive(2)
         self.assertEqual(self.notices(), [(task_id, model.BLOCKED)])
 
+    def test_blocked_after_reporting_done_is_announced_once(self):
+        task_id = self.add_task(verify="make test")
+        self.drive()
+        self.work(task_id)
+        self.report(task_id)
+        self.tab(task_id).state = model.BLOCKED
+        self.drive(20)
+        self.assertEqual(self.deliver(), [(task_id, model.BLOCKED)])
+        self.drive(700)
+        self.assertEqual((self.state(task_id), self.notices()), ((model.ATTENTION, model.BLOCKED), []))
+        self.work(task_id)
+        self.drive(20)
+        self.assertEqual((self.state(task_id), self.notices()), (model.RUNNING, []))
+        self.rest(task_id)
+        self.assertEqual((self.state(task_id), self.notices()), (model.DONE, []))
+
     def test_after_the_trust_prompt_the_start_deadline_begins_again(self):
         task_id = self.add_task()
         self.drive()
@@ -227,6 +250,28 @@ class Questions(EngineCase):
         self.work(task_id)
         self.assertEqual(self.state(task_id), model.RUNNING)
 
+    def test_answered_in_the_tab_before_the_end_of_the_turn_was_seen(self):
+        task_id = self.ask()
+        self.deliver()
+        self.drive(25)
+        self.assertEqual((self.state(task_id), self.engine.outcome()), (model.ASKING, None))
+        self.drive(10)
+        self.assertEqual((self.state(task_id), self.notices()), (model.RUNNING, []))
+        self.report(task_id)
+        self.rest(task_id)
+        self.assertEqual(self.state(task_id), model.DONE)
+
+    def test_work_goes_on_while_another_answer_is_still_to_be_sent(self):
+        task_id = self.ask()
+        self.store.answer(task_id, "左")
+        self.report(task_id, "ask", "もう一つ")
+        self.drive(60)
+        self.assertEqual(self.state(task_id), model.ASKING)
+
+    def test_a_worker_that_just_asked_does_not_count_as_other_progress(self):
+        self.ask()
+        self.assertFalse(self.engine.wait().others_progress)
+
     def test_second_question_in_the_same_turn_is_raised_too(self):
         task_id = self.ask()
         self.report(task_id, "ask", "もう一つ")
@@ -242,6 +287,16 @@ class Questions(EngineCase):
         self.assertEqual(self.tab(task_id).received, ["左"])
         self.drive(20)
         self.assertEqual((self.state(task_id), self.verified), (model.RUNNING, []))
+
+    def test_a_worker_that_left_before_the_answer_is_not_taken_as_finished(self):
+        task_id = self.ask()
+        self.deliver()
+        self.store.answer(task_id, "左")
+        self.report(task_id)
+        self.tab(task_id).alive = False
+        self.drive(20)
+        self.assertEqual((self.state(task_id), self.verified), ((model.ATTENTION, model.EXITED), []))
+        self.assertEqual(self.notices(), [(task_id, model.EXITED)])
 
     def test_worker_that_vanishes_while_asking(self):
         task_id = self.ask()
@@ -316,6 +371,86 @@ class Verification(EngineCase):
         self.complete(task_id)
         self.drive(1000)
         self.assertEqual(self.state(task_id), model.VERIFYING)
+
+
+class WorkAfterTheReport(EngineCase):
+    def verifying(self):
+        task_id = self.add_task(verify="make test")
+        self.engine.spawn = lambda home, verification_id: self.store.claim_verification(verification_id, 1)
+        self.engine.is_running = lambda home, verification_id: self.store.verification_wanted(verification_id)
+        self.drive()
+        self.complete(task_id)
+        self.assertEqual(self.state(task_id), model.VERIFYING)
+        return task_id
+
+    def test_work_during_the_verification_stops_it_and_the_report_stays_valid(self):
+        task_id = self.verifying()
+        following = self.add_task("following")
+        stopped = self.store.current_verification(self.store.task(task_id))["id"]
+        self.work(task_id)
+        self.assertEqual((self.state(task_id), self.store.verification_wanted(stopped)), (model.RUNNING, False))
+        self.drive(60)
+        self.assertEqual((self.state(task_id), self.state(following)), (model.RUNNING, model.WAITING))
+        self.engine.spawn, self.engine.is_running = self.verify_now, lambda home, verification_id: False
+        self.rest(task_id)
+        self.assertEqual((self.state(task_id), self.state(following)), (model.DONE, model.RUNNING))
+        self.assertNotIn(stopped, self.verified)
+        self.assertEqual(self.notices(), [])
+
+    def test_an_abandoned_verification_is_not_wanted_when_the_next_one_begins(self):
+        task_id = self.verifying()
+        stopped = self.store.current_verification(self.store.task(task_id))["id"]
+        self.work(task_id)
+        self.rest(task_id)
+        self.assertEqual(self.state(task_id), model.VERIFYING)
+        self.assertFalse(self.store.verification_wanted(stopped))
+
+    def test_a_confirmation_during_the_verification_is_raised(self):
+        task_id = self.verifying()
+        self.tab(task_id).state = model.BLOCKED
+        self.drive(30)
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.BLOCKED))
+        self.assertEqual(self.deliver(), [(task_id, model.BLOCKED)])
+
+    def test_a_passing_result_does_not_finish_a_task_whose_worker_works(self):
+        task_id = self.add_task(verify="make test")
+
+        def pass_while_working(home, verification_id):
+            self.verify_now(home, verification_id)
+            self.tab(task_id).state = model.WORKING
+            self.engine.spawn = self.verify_now
+
+        self.engine.spawn = pass_while_working
+        self.drive()
+        self.complete(task_id)
+        self.assertEqual(self.state(task_id), model.RUNNING)
+        self.rest(task_id)
+        self.assertEqual((self.state(task_id), len(self.verified)), (model.DONE, 2))
+
+    def test_a_newer_report_replaces_the_earlier_one(self):
+        task_id = self.verifying()
+        self.work(task_id)
+        self.report(task_id, "fail", "やはり壊れていた")
+        self.drive()
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.FAILED))
+
+    def test_work_while_waiting_for_approval_asks_for_approval_again(self):
+        task_id = self.add_task()
+        self.drive()
+        self.complete(task_id)
+        self.assertEqual(self.deliver(), [(task_id, model.APPROVAL)])
+        self.drive(1000)
+        self.work(task_id)
+        self.drive(20)
+        self.assertEqual((self.state(task_id), self.notices()), (model.RUNNING, []))
+        self.rest(task_id)
+        self.assertEqual((self.state(task_id), self.deliver()), (model.APPROVAL, [(task_id, model.APPROVAL)]))
+
+    def test_a_short_burst_of_work_restarts_the_three_quiet_seconds(self):
+        task_id = self.verifying()
+        self.work(task_id)
+        self.rest(task_id, 2)
+        self.assertEqual(self.state(task_id), model.RUNNING)
 
 
 class Dependencies(EngineCase):

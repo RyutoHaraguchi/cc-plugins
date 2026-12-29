@@ -374,10 +374,10 @@ class Store:
             "UPDATE attempts SET turn = ? WHERE task_id = ? AND n = ?", (turn, task["id"], task["attempt"])
         )
 
-    def _start_turn(self, task: Mapping[str, Any]) -> None:
+    def _set_deadline(self, task: Mapping[str, Any], seconds: float) -> None:
         self._db.execute(
-            "UPDATE attempts SET turn = 'starting', turn_deadline = ? WHERE task_id = ? AND n = ?",
-            (self.now() + model.START_SECONDS, task["id"], task["attempt"]),
+            "UPDATE attempts SET turn_deadline = ? WHERE task_id = ? AND n = ?",
+            (self.now() + seconds, task["id"], task["attempt"]),
         )
 
     def _queue_input(self, task: Mapping[str, Any], body: str) -> None:
@@ -471,18 +471,22 @@ class Store:
             task = self._expect(seen)
             if turn is not None:
                 self._set_turn(task, turn)
-            if reason == model.FAILED:
+            if reason in (model.FAILED, model.EXITED):
                 self._handle_reports(task)
             self._raise_attention(task, reason, detail)
 
     def resume(self, seen: Mapping[str, Any], turn: str) -> None:
         with self._write():
             task = self._expect(seen)
+            if task["state"] in (model.VERIFYING, model.APPROVAL):
+                self._db.execute(
+                    "UPDATE reports SET handled_at = NULL WHERE id = ("
+                    " SELECT max(id) FROM reports WHERE task_id = ? AND attempt = ? AND kind = 'done')",
+                    (task["id"], task["attempt"]),
+                )
             self._move(task["id"], model.RUNNING)
-            if turn == model.STARTING:
-                self._start_turn(task)
-            else:
-                self._set_turn(task, turn)
+            self._set_turn(task, turn)
+            self._set_deadline(task, model.START_SECONDS if turn == model.STARTING else model.DONE_REPORT_SECONDS)
 
     def take_question(self, seen: Mapping[str, Any], turn: str) -> None:
         with self._write():
@@ -523,7 +527,8 @@ class Store:
                 (task["id"], task["attempt"]),
             )
             self._handle_reports(task)
-            self._start_turn(task)
+            self._set_turn(task, model.STARTING)
+            self._set_deadline(task, model.START_SECONDS)
             return "\n\n".join(row["body"] for row in queued)
 
     def _settle_send(self, task: Mapping[str, Any], state: str) -> None:
@@ -566,6 +571,8 @@ class Store:
                     self._notify_once(task, model.REPORT_LATE, entry.body)
             else:
                 self._add_report(task, entry, handled_at=None)
+                if entry.kind == model.DONE:
+                    self._set_deadline(task, model.DONE_REPORT_SECONDS)
 
     def _add_report(self, task: Mapping[str, Any], entry: Entry, handled_at: Optional[float]) -> None:
         self._insert(
@@ -598,11 +605,14 @@ class Store:
             self._move(task_id, model.RUNNING)
             self._queue_input(task, body)
 
+    def check_approve(self, task_id: str) -> sqlite3.Row:
+        task = self.task(task_id)
+        self._require(task, task["state"] == model.APPROVAL, "承認")
+        return task
+
     def approve(self, task_id: str) -> None:
         with self._write():
-            task = self.task(task_id)
-            self._require(task, task["state"] == model.APPROVAL, "承認")
-            self._move(task_id, model.DONE)
+            self._move(self.check_approve(task_id)["id"], model.DONE)
 
     def reject(self, task_id: str, body: str) -> None:
         with self._write():
@@ -750,7 +760,8 @@ class Store:
         return bool(
             self._one(
                 "SELECT 1 FROM verifications JOIN tasks ON tasks.id = verifications.task_id"
-                " WHERE verifications.id = ? AND tasks.state = 'verifying' AND tasks.attempt = verifications.attempt",
+                " WHERE verifications.id = ? AND tasks.state = 'verifying'"
+                " AND verifications.id = (SELECT max(id) FROM verifications WHERE task_id = tasks.id)",
                 verification_id,
             )
         )

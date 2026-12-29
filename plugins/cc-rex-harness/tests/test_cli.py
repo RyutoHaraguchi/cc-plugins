@@ -119,6 +119,16 @@ class Flow(CliCase):
             self.assertEqual(self.state(task_id), (model.ATTENTION, model.FAILED))
         self.ok("retry", task_id)
 
+    def test_approval_is_refused_while_the_worker_is_active(self):
+        task_id = self.add()
+        self.wait(self.tell(task_id, "done"), *[lambda: None] * 8)
+        for active in (model.WORKING, model.BLOCKED):
+            self.tab(task_id).state = active
+            self.assertEqual(self.rexh("approve", task_id)[0], 3)
+            self.assertEqual(self.state(task_id), model.APPROVAL)
+        self.tab(task_id).state = model.QUIET
+        self.assertEqual(self.ok("approve", task_id)["state"], model.DONE)
+
     def test_cancel_closes_the_tab_and_strands_dependents(self):
         first = self.add(name="first")
         second = self.add("--after", first, name="second")

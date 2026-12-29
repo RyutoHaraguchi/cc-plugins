@@ -59,7 +59,6 @@ class Decide(unittest.TestCase):
             ("stale quiet after input", dict(turn=starting, observed="quiet", settled=True), ("stay", starting, None)),
             ("start deadline", dict(turn=starting, observed="quiet", overdue=True), ("raise", starting, "not_started")),
             ("work beats deadline", dict(turn=starting, observed="working", overdue=True), ("stay", running, None)),
-            ("report beats deadline", dict(turn=starting, observed="quiet", overdue=True, report="done"), ("stay", running, None)),
             ("question in an unseen turn", dict(turn=starting, observed="quiet", report="ask"), ("take_question", running, None)),
             ("blocked", dict(turn=running, observed="blocked"), ("raise", running, "blocked")),
             ("question beats blocked", dict(turn=running, observed="blocked", report="ask"), ("take_question", running, None)),
@@ -69,7 +68,8 @@ class Decide(unittest.TestCase):
             ("input ready", dict(turn=ended, observed="quiet", queued_input=True), ("send", ended, None)),
             ("input held", dict(turn=ended, observed="working", queued_input=True), ("stay", running, None)),
             ("input to gone worker", dict(turn=ended, observed="gone", queued_input=True), ("raise", ended, "exited")),
-            ("turn never ends", dict(turn=running, observed="working", report="done", report_age=600), ("raise", running, "turn_open")),
+            ("gone before the input", dict(turn=running, observed="gone", report="done", queued_input=True), ("raise", ended, "exited")),
+            ("turn never ends", dict(turn=running, observed="working", report="done", overdue=True), ("raise", running, "turn_open")),
         ]
         for name, facts, expected in cases:
             with self.subTest(name):
@@ -81,6 +81,8 @@ class Decide(unittest.TestCase):
             ("waits", dict(turn=running, observed="quiet", settled=True), ("stay", ended, None)),
             ("same turn goes on", dict(turn=running, observed="working"), ("stay", running, None)),
             ("answered in the tab", dict(turn=ended, observed="working"), ("resume", running, None)),
+            ("works on and on", dict(turn=running, observed="working", settled=True), ("resume", running, None)),
+            ("works on with an answer left", dict(turn=running, observed="working", settled=True, queued_input=True), ("stay", running, None)),
             ("finished on its own", dict(turn=running, observed="working", report="done"), ("resume", running, None)),
             ("gone", dict(turn=ended, observed="gone"), ("raise", ended, "exited")),
         ]
@@ -92,6 +94,10 @@ class Decide(unittest.TestCase):
         running, starting, ended = model.RUNNING, model.STARTING, model.ENDED
         cases = [
             ("blocked", "blocked", dict(turn=running, observed="blocked"), ("stay", running, None)),
+            ("blocked", "done but still blocked", dict(turn=running, observed="blocked", report="done"), ("stay", running, None)),
+            ("blocked", "done and quiet", dict(turn=running, observed="quiet", settled=True, report="done"), ("resume", ended, None)),
+            ("blocked", "done and gone", dict(turn=running, observed="gone", report="done"), ("resume", ended, None)),
+            ("blocked", "asks", dict(turn=running, observed="blocked", report="ask"), ("resume", running, None)),
             ("blocked", "worked again", dict(turn=running, observed="working"), ("resume", running, None)),
             ("blocked", "trust confirmed", dict(turn=starting, observed="quiet", settled=True), ("resume", starting, None)),
             ("not_started", "late start", dict(turn=starting, observed="working"), ("resume", running, None)),

@@ -59,6 +59,7 @@ WORKING = "working"
 BLOCKED = "blocked"
 QUIET = "quiet"
 GONE = "gone"
+ACTIVE = frozenset({WORKING, BLOCKED})
 
 ASK = "ask"
 FAIL = "fail"
@@ -73,7 +74,7 @@ REASON_LABELS = {
     NOT_STARTED: "worker の作業開始を確認できない",
     NO_REPORT: "worker が報告せずにターンを終えた",
     TURN_OPEN: "完了の報告後も worker のターンが終わらない",
-    EXITED: "worker が報告せずに終了した",
+    EXITED: "worker が途中で終了した",
     FAILED: "worker が失敗を報告した",
     VERIFY_FAILED: "検証に通らない",
     VERIFY_LOST: "検証のプロセスが繰り返し消えた",
@@ -98,8 +99,9 @@ RESUMES_ON = {
     SEND_UNKNOWN: {WORKING},
     TURN_OPEN: {QUIET},
 }
+OUTLASTS_DONE = frozenset({BLOCKED, TURN_OPEN})
 
-QUIET_SECONDS = 3.0
+SETTLE_SECONDS = {QUIET: 3.0, WORKING: 30.0}
 START_SECONDS = 60.0
 PREPARE_SECONDS = 1800.0
 DONE_REPORT_SECONDS = 600.0
@@ -135,7 +137,6 @@ class Situation(NamedTuple):
     settled: bool = False
     overdue: bool = False
     report: Optional[str] = None
-    report_age: float = 0.0
     queued_input: bool = False
     reason: Optional[str] = None
 
@@ -174,8 +175,9 @@ def decide(now: Situation) -> Decision:
 
 
 def _decide_asking(now: Situation, turn: str) -> Decision:
+    working_on = now.observed == WORKING and now.settled and not now.queued_input
     answered_in_tab = now.turn == ENDED and now.observed == WORKING
-    if now.report or answered_in_tab:
+    if now.report or answered_in_tab or working_on:
         return Decision(RESUME, RUNNING)
     if now.observed == GONE:
         return Decision(RAISE, turn, EXITED)
@@ -183,7 +185,7 @@ def _decide_asking(now: Situation, turn: str) -> Decision:
 
 
 def _decide_attention(now: Situation, turn: str) -> Decision:
-    if now.report and not (now.reason == TURN_OPEN and now.report == DONE):
+    if now.report and not (now.report == DONE and now.reason in OUTLASTS_DONE):
         return Decision(RESUME, RUNNING)
     if now.reason not in RESUMES_ON:
         return Decision(STAY, now.turn)
@@ -200,7 +202,8 @@ def _decide_running(now: Situation, turn: str) -> Decision:
     if now.report == FAIL:
         return Decision(RAISE, turn, FAILED)
     if now.observed == GONE:
-        return Decision(FINISH, turn) if now.report else Decision(RAISE, turn, EXITED)
+        finished = now.report and not now.queued_input
+        return Decision(FINISH, turn) if finished else Decision(RAISE, turn, EXITED)
     if now.observed == BLOCKED:
         return Decision(RAISE, turn, BLOCKED)
     if turn == ENDED:
@@ -209,7 +212,7 @@ def _decide_running(now: Situation, turn: str) -> Decision:
         return Decision(FINISH, turn) if now.report else Decision(RAISE, turn, NO_REPORT)
     if turn == STARTING and now.overdue:
         return Decision(RAISE, turn, NOT_STARTED)
-    if now.report and now.report_age >= DONE_REPORT_SECONDS:
+    if now.report and now.overdue:
         return Decision(RAISE, turn, TURN_OPEN)
     return Decision(STAY, turn)
 
