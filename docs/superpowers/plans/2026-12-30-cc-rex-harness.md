@@ -1,0 +1,136 @@
+# cc-rex-harness 実装計画
+
+設計は `docs/superpowers/specs/2026-12-30-cc-rex-harness-design.md`。この文書は、コードの形と完了条件を決める。
+
+## 完了条件
+
+1. 単体テストがすべて通る（rex を呼ばない）。
+2. 偽の worker を実際の rex のタブで動かす接続テストが通る（完了、質問、失敗、報告なしの終了）。
+3. claude と codex を 1 つずつ使い、依存関係のある 2 タスクが完了する。
+4. 作業流儀が「なし」とテスト用の流儀の両方で、同じタスクが完了する。
+5. 敵対的レビューで再現した不具合がすべて直っている。
+6. `claude plugin validate` が通る。
+
+## 置き場所
+
+```text
+plugins/cc-rex-harness/
+  .claude-plugin/plugin.json
+  README.md
+  commands/rex-harness.md
+  skills/rex-harness/SKILL.md
+  skills/rex-harness/scripts/rexh            実行ファイル。隣の rexhlib を読む
+  skills/rex-harness/scripts/rexhlib/
+    model.py      状態、遷移表、判断だけの純粋な関数
+    store.py      SQLite。書き込みはすべて BEGIN IMMEDIATE の 1 トランザクション
+    rexio.py      rex の CLI を呼ぶ薄い層（launch / status / send / close）
+    engine.py     1 回分の tick。store と rexio と時計を受け取る
+    verify.py     検証の子プロセス
+    prompt.py     依頼文の組み立て
+    worktree.py   git worktree の作成と削除
+    cli.py        引数の解釈と出力
+  tests/          unittest（標準ライブラリのみ）
+```
+
+Python 3.9 以上（/usr/bin/python3 で動くこと）。外部パッケージは使わない。
+
+## データの形
+
+台帳は `$REXH_HOME`、なければ `~/.local/state/rexh/`。`ledger.db`（WAL）、`logs/`、`prompts/`、`locks/` を置く。フォルダの権限は 0700。
+
+| 表 | 主な列 |
+|---|---|
+| runs | id, name, cwd, env（渡す環境変数）, session_id（rex のセッション）, created_at |
+| tasks | id, run_id, name, spec, agent, model, style, edits, workspace（絶対パス）, branch / base（専用 worktree のときだけ）, prepare, verify, verify_timeout, state, reason, rejections, attempt |
+| deps | task_id, depends_on, integrated_at |
+| attempts | task_id, n, block_id, agent_session_id, turn（starting / running / ended）, turn_deadline, launched_at |
+| reports | id, task_id, attempt, kind（done / ask / fail）, body, handled_at |
+| outbox | id, task_id, attempt, body, state（queued / sending / sent） |
+| verifications | id, task_id, attempt, pid, started_at, exit_code, timed_out, log_path, finished_at |
+| notices | id, run_id, task_id, kind, body, created_at, delivered_at |
+
+タスクの状態は 1 つの列だけで表し、真偽値を並べない。
+
+`waiting, launching, running, asking, verifying, approval, attention, done, cancelled`
+
+遷移は model.py の表 1 つで定義し、表にない遷移は例外にする。
+
+## 守る不変条件
+
+- **編集権は状態から導く。** 別のロックは作らない。`edits` のタスクが、同じ workspace で `launching` から `attention` までの状態にあれば、その workspace は使用中。判定と `launching` への変更は同じトランザクションで行い、run をまたいで調べる。パスは realpath で比べる。
+- **起動は 1 試行につき 1 回。** `launching` と試行番号を記録してから rex を呼び、block_id を記録する。途中で落ちて block_id がなければ、タブのラベル `rexh:<task>:<attempt>` で探す。見つかれば引き継ぎ、見つからなければ `attention`。
+- **入力の送信は多くても 1 回。** `sending` を記録してから送る。`sending` のまま再開したら `attention`。worker のターンが終わっているときだけ送る。
+- **報告は現在の試行だけ受け付ける。** 古い試行の報告は終了コード 3 で拒否する。`verifying` 以降の重複した `done` は成功扱いで無視する。
+- **検証は worker のターンが終わってから。** 子プロセスを別セッションで起動し、`wait` が終了しても続ける。子が `locks/verify.lock` を flock で取り、制限時間を守り、結果を台帳に書く。時間切れでは孫まで含めて止める。子が結果なしで消えていたら、もう一度検証する。待ち時間は制限時間に含めない。
+- **`wait` は run ごとに 1 つ。** `locks/wait-<run>.lock` を flock で取る。取れなければ終了コード 4。
+- **通知は届くまで消さない。** 出力してから `delivered_at` を書く。
+
+## ターンの追跡
+
+入力（起動を含む）を送るたびに turn を `starting` とし、期限を 60 秒後にする。
+
+- `working` を見たら `running`。
+- `running` の後に `done` か `idle` が 3 秒続いたら `ended`。
+- `starting` のまま報告が届き、状態が `done` か `idle` で 3 秒続いたら `ended`（短いターンを見逃した場合）。
+- `starting` のまま期限が来たら `attention`（理由 `not_started`）。
+- `blocked` は `attention`（理由 `blocked`）。確認の文言を通知に含める。
+- 報告なしで `ended` なら `attention`（理由 `no_report`）。
+- タブかプロセスが消えていれば `attention`（理由 `exited`）。ただし報告が先に届いていれば報告を優先する。
+- 理由が `blocked`、`not_started`、`no_report` の `attention` で、同じ試行が `working` に戻るか報告が届けば `running` に戻す。
+- rex の呼び出し自体の失敗は、worker の停止とみなさない。続けて 30 秒失敗したら `wait` が理由を出して終了する。
+
+## CLI
+
+出力は人が読める文章。`--json` で JSON。終了コードは 0 成功、2 引数の誤り、3 状態に合わない操作、4 `wait` の重複。
+
+```text
+rexh run create --name N [--cwd DIR]
+rexh run list
+rexh task add --run R --name N (--spec TEXT | --spec-file F) --agent claude|codex
+     [--model M] [--after TASK]... [--verify CMD] [--verify-timeout SEC]
+     [--read-only] [--style NAME|none]
+     [--worktree BRANCH [--base REF] [--prepare CMD] | --workspace DIR]
+rexh wait --run R
+rexh status [--run R]
+rexh show TASK                    依頼文、報告、検証ログの場所
+rexh answer TASK (TEXT | --file F)
+rexh approve TASK
+rexh reject TASK (TEXT | --file F)
+rexh retry TASK [--note TEXT]
+rexh cancel TASK
+rexh integrated TASK [--into TASK]...   省略時はまだ始まっていない後続すべて
+rexh worktree rm TASK
+rexh done|fail|ask --task T --attempt N (TEXT | --file F)
+```
+
+- 編集するタスクが既定。調査やレビューは `--read-only`。
+- worktree の場所は `<リポジトリの親>/<リポジトリ名>.rexh/<branch>`。`--worktree` に同じ run の別タスクと同じ branch を渡すと、同じ worktree を使う。
+- `worktree rm` は、未コミットの変更があるとき、または branch のコミットが run の cwd の HEAD に含まれないときに拒否する。強制する引数は作らない。branch は消さない。
+- `reject` は `approval` だけでなく、検証に 3 回落ちた `attention` にも使える。差し戻しの回数を 0 に戻す。
+- `cancel` は worker のタブを閉じ、`waiting` の後続を `attention`（理由 `dependency_cancelled`）にする。
+- `retry` は前のタブが閉じたことを確かめてから `waiting` に戻す。`dependency_cancelled` には使えない。
+
+## worker の起動
+
+- `rex run --focus=false --keep-open --json --label rexh:<task>:<attempt> -c <workspace> -s <session>` を使う。
+- claude は `claude --permission-mode auto --session-id <uuid> [--model M] <prompt>`。
+- codex は `codex --approve-for-me --add-dir <REXH_HOME> [--model M] <prompt>`。
+- `CLAUDE_CONFIG_DIR` と `CODEX_HOME` は、run の作成時に設定されていた場合だけ `--env` で渡す。
+- 依頼文は `prompts/` にも保存する。
+- テスト用に `REXH_AGENT_CMD_CLAUDE` / `REXH_AGENT_CMD_CODEX` で実行ファイルを差し替えられる。
+
+## 作業流儀
+
+`$REXH_HOME/styles/<name>.md`、次に plugin の `styles/<name>.md` の順に探す。既定は `$REXH_HOME/config.json` の `default_style`、なければ `none`。見つからなければ `task add` が終了コード 2 で止まり、起動時にもう一度確かめる。
+
+## 進め方
+
+1 つの担当が順に作る。状態、台帳、CLI が同じデータの形を共有するため、分けると食い違う。
+
+1. model と store と単体テスト
+2. prompt、rexio、engine、verify
+3. CLI
+4. worktree と統合待ち
+5. 偽の worker による接続テスト
+
+skill、README、実物の worker での通し確認、レビューは main が行う。
