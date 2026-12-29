@@ -165,8 +165,12 @@ class EngineCase(StoreCase):
             clock=self.clock,
             spawn=self.verify_now,
             is_running=lambda home, verification_id: False,
-            find_agent_session=lambda *_: None,
+            find_agent_session=self.find_agent_session,
         )
+
+    def find_agent_session(self, codex_home, workspace, launched_at, known):
+        self.assertGreater(launched_at, 0)
+        return "codex-session"
 
     def verify_now(self, home, verification_id):
         self.assertTrue(self.store.claim_verification(verification_id, 1))

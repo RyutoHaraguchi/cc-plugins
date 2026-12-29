@@ -169,6 +169,13 @@ class Removal(WorktreeCase):
         self.assertEqual(self.remove(), 3)
         self.assertEqual((self.path / "first").read_text(), "changed")
 
+    def test_refused_with_untracked_files_that_git_is_told_to_hide(self):
+        git(self.repo, "config", "status.showUntrackedFiles", "no")
+        self.finish(self.task_id)
+        (self.path / "new").write_text("x")
+        self.assertEqual(self.remove(), 3)
+        self.assertTrue((self.path / "new").exists())
+
     def test_refused_until_the_commits_are_in_the_main_folder(self):
         commit(self.path, "work")
         self.finish(self.task_id)

@@ -285,7 +285,7 @@ class Engine:
         found = self.find_agent_session(
             Path(json.loads(self.store.run(self.run_id)["env"]).get("CODEX_HOME") or Path.home() / ".codex"),
             task["workspace"],
-            attempt["launched_at"],
+            attempt["claimed_at"],
             self.store.known_agent_sessions(),
         )
         if found:

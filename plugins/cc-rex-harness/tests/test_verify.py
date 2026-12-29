@@ -197,7 +197,8 @@ class Detached(VerifyCase):
         self.addCleanup(bystander.wait)
         self.addCleanup(bystander.kill)
         verify.stop_command(f"{bystander.pid} Thu Jan  1 00:00:00 1970")
-        self.assertIsNone(bystander.poll())
+        with self.assertRaises(subprocess.TimeoutExpired):
+            bystander.wait(timeout=0.5)
 
 
 if __name__ == "__main__":

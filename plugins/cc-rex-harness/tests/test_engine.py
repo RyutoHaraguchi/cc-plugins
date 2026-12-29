@@ -402,6 +402,17 @@ class LaunchRecovery(EngineCase):
         self.drive()
         self.assertEqual((self.state(task_id), self.rex.launches), (model.RUNNING, 1))
 
+    def test_a_worker_that_reports_after_its_launch_seemed_lost(self):
+        task_id = self.add_task(agent="codex")
+        self.rex.fail_at["launch"] = RexError("timeout")
+        self.drive()
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.LAUNCH_FAILED))
+        self.rex.launch(session="", cwd="", label=f"rexh:{task_id}:1", title="", env={}, command=[])
+        self.report(task_id)
+        self.drive(8)
+        self.assertEqual(self.state(task_id), model.APPROVAL)
+        self.assertEqual(self.store.attempt(task_id, 1)["agent_session_id"], "codex-session")
+
     def test_a_launch_error_without_a_tab_needs_attention(self):
         task_id = self.add_task()
         self.rex.fail_at["launch"] = RexNotFound("session not found")
