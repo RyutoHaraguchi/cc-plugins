@@ -672,18 +672,11 @@ class Store:
             reason = f"、{model.REASON_LABELS[task['reason']]}" if task["reason"] else ""
             raise Conflict(f"task {task['id']} は{action}できる状態ではありません（{label}{reason}）")
 
-    def answer(self, task_id: str, body: str) -> None:
-        with self._write():
-            task = self.task(task_id)
-            self._require(task, task["state"] == model.ASKING, "回答")
-            self._move(task_id, model.RUNNING)
-            self._queue_input(task, body)
-
     def _delivered_request(
         self, task_id: str, seen: Optional[Mapping[str, Any]], action: str, *kinds: str
     ) -> sqlite3.Row:
         task = self.task(task_id)
-        kind = task["reason"] or task["state"]
+        kind = model.ASK if task["state"] == model.ASKING else task["reason"] or task["state"]
         self._require(task, kind in kinds, action)
         request = self._one(
             "SELECT * FROM notices WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1", task_id, kind
@@ -693,6 +686,16 @@ class Store:
                 f"task {task_id} に、まだ読んでいない新しい通知があります。wait を動かし、その内容を確かめてから判断してください"
             )
         return request
+
+    def check_answer(self, task_id: str, seen: Optional[Mapping[str, Any]] = None) -> sqlite3.Row:
+        return self._delivered_request(task_id, seen, "回答", model.ASK)
+
+    def answer(self, seen: Mapping[str, Any], body: str) -> None:
+        with self._write():
+            self.check_answer(seen["task_id"], seen)
+            task = self.task(seen["task_id"])
+            self._move(task["id"], model.RUNNING)
+            self._queue_input(task, body)
 
     def check_approve(self, task_id: str, seen: Optional[Mapping[str, Any]] = None) -> sqlite3.Row:
         return self._delivered_request(task_id, seen, "承認", model.APPROVAL)

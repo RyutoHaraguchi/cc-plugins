@@ -83,7 +83,7 @@ class Turns(EngineCase):
         self.work(task_id)
         self.report(task_id, "ask", "どちら?")
         self.rest(task_id)
-        self.store.answer(task_id, "左")
+        self.answer(task_id, "左")
         self.drive(10)
         self.assertEqual(self.tab(task_id).received, ["左"])
         self.assertEqual(self.state(task_id), model.RUNNING)
@@ -96,7 +96,7 @@ class Turns(EngineCase):
         self.report(task_id, "ask", "どちら?")
         self.drive(2)
         self.assertEqual(self.state(task_id), model.ASKING)
-        self.store.answer(task_id, "左")
+        self.answer(task_id, "左")
         self.drive(5)
         self.assertEqual(self.tab(task_id).received, ["左"])
 
@@ -230,7 +230,7 @@ class Questions(EngineCase):
         task_id = self.ask()
         self.assertEqual(self.state(task_id), model.ASKING)
         self.assertEqual(self.notices(), [(task_id, model.ASK)])
-        self.store.answer(task_id, "左")
+        self.answer(task_id, "左")
         self.drive(10)
         self.assertEqual(self.tab(task_id).received, [])
         self.rest(task_id)
@@ -241,7 +241,7 @@ class Questions(EngineCase):
     def test_terminal_escapes_are_removed_from_input(self):
         task_id = self.ask()
         self.rest(task_id)
-        self.store.answer(task_id, "\x1b[31m赤\x1b[0m\r\n次\x03\n\tx")
+        self.answer(task_id, "\x1b[31m赤\x1b[0m\r\n次\x03\n\tx")
         self.drive()
         self.assertEqual(self.tab(task_id).received, ["赤\n次\n    x"])
 
@@ -264,7 +264,7 @@ class Questions(EngineCase):
 
     def test_work_goes_on_while_another_answer_is_still_to_be_sent(self):
         task_id = self.ask()
-        self.store.answer(task_id, "左")
+        self.answer(task_id, "左")
         self.report(task_id, "ask", "もう一つ")
         self.drive(60)
         self.assertEqual(self.state(task_id), model.ASKING)
@@ -282,7 +282,7 @@ class Questions(EngineCase):
 
     def test_report_from_before_an_answer_does_not_end_the_next_turn(self):
         task_id = self.ask()
-        self.store.answer(task_id, "左")
+        self.answer(task_id, "左")
         self.report(task_id)
         self.rest(task_id)
         self.assertEqual(self.tab(task_id).received, ["左"])
@@ -292,7 +292,7 @@ class Questions(EngineCase):
     def test_a_worker_that_left_before_the_answer_is_not_taken_as_finished(self):
         task_id = self.ask()
         self.deliver()
-        self.store.answer(task_id, "左")
+        self.answer(task_id, "左")
         self.report(task_id)
         self.tab(task_id).alive = False
         self.drive(20)
@@ -589,7 +589,7 @@ class SendRecovery(EngineCase):
         self.report(task_id, "ask", "どちら?")
         self.rest(task_id)
         self.deliver()
-        self.store.answer(task_id, "左")
+        self.answer(task_id, "左")
         self.rex.crash_at = moment
         with self.assertRaises(Crash):
             self.engine.tick()
@@ -751,7 +751,7 @@ class ReportsNeverTold(EngineCase):
         task_id = self.start()
         self.report(task_id, "ask", "どちら?")
         self.drive()
-        self.store.answer(task_id, "左")
+        self.answer(task_id, "左")
         self.report(task_id, "done", "待たずに終えた")
         self.rex.tabs.clear()
         self.drive()

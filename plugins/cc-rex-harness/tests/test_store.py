@@ -277,7 +277,7 @@ class Commands(StoreCase):
     def test_commands_are_refused_outside_their_state(self):
         task_id = self.add_task()
         for action in (
-            lambda: self.store.answer(task_id, "x"),
+            lambda: self.store.check_answer(task_id),
             lambda: self.store.check_approve(task_id),
             lambda: self.store.check_reject(task_id),
             lambda: self.store.check_retry(task_id),

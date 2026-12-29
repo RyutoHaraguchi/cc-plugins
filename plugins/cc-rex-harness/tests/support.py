@@ -88,6 +88,10 @@ class StoreCase(unittest.TestCase):
         notices = self.store.undelivered_notices(self.store.task(task_id)["run_id"])
         self.store.mark_delivered([row["id"] for row in notices if row["task_id"] == task_id])
 
+    def answer(self, task_id, body):
+        self.read_request(task_id)
+        self.store.answer(self.store.check_answer(task_id), body)
+
     def approve(self, task_id):
         self.read_request(task_id)
         self.store.approve(self.store.check_approve(task_id))

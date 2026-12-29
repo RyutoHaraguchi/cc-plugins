@@ -416,7 +416,10 @@ def _take_reports_first(ctx: Context, task: Mapping[str, Any]) -> None:
 
 
 def _answer(ctx: Context, args: argparse.Namespace) -> None:
-    ctx.store.answer(args.task, prompt.answer(_text(args)))
+    text = prompt.answer(_text(args))
+    request = ctx.store.check_answer(args.task)
+    _take_reports_first(ctx, ctx.store.task(args.task))
+    ctx.store.answer(request, text)
     _confirm(ctx, args.task, "への回答を記録しました。wait が worker に届けます")
 
 

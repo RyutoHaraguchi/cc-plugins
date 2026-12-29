@@ -229,6 +229,27 @@ class Flow(CliCase):
                     self.assertEqual([n["body"] for n in self.wait()["notices"]], [] if told else ["二つ目"])
                     self.ok(command[0], task_id, *command[1:])
 
+    def test_an_answer_goes_only_to_the_question_main_read(self):
+        read = inbox.read
+        for told in (False, True):
+            with self.subTest(told=told):
+                self.run_id = self.add_run()
+                self.engine = self.start_engine()
+                task_id = self.add("--read-only")
+                self.wait(self.tell(task_id, "ask", "一つ目"))
+                self.send(task_id, "ask", "二つ目")
+
+                def wait_meanwhile(*args, told=told):
+                    with mock.patch.object(inbox, "read", read):
+                        self.wait() if told else self.drive(8)
+                    return read(*args)
+
+                with mock.patch.object(inbox, "read", wait_meanwhile):
+                    self.assertEqual(self.rexh("answer", task_id, "はい")[0], 3)
+                self.assertIn("wait", self.err)
+                self.assertEqual([n["body"] for n in self.wait()["notices"]], [] if told else ["二つ目"])
+                self.ok("answer", task_id, "はい")
+
     def test_a_request_not_yet_delivered_cannot_be_decided(self):
         approval, failing = self.add("--read-only"), self.add("--read-only", "--verify", "make test")
         self.exit_codes = [1, 1, 1]
