@@ -95,6 +95,8 @@ def _obstacles(store: Store, task: Mapping[str, Any]) -> list[str]:
     ]
     if store.has_open_tab(task):
         unmet.append("前の worker のタブが閉じること")
+    if store.has_running_verification(task):
+        unmet.append("前の検証が止まること")
     return unmet or [
         f"フォルダを使っている {row['id']}（{row['name']}、{model.STATE_LABELS[row['state']]}、run {row['run_id']}）の完了"
         for row in store.folder_holders(task)

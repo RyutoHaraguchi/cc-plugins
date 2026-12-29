@@ -446,8 +446,16 @@ class Store:
             )
         )
 
+    def has_running_verification(self, task: Mapping[str, Any]) -> bool:
+        return any(verification["task_id"] == task["id"] for verification in self.unfinished_verifications())
+
     def can_launch(self, task: Mapping[str, Any]) -> bool:
-        return not (self.unmet_dependencies(task) or self.folder_holders(task) or self.has_open_tab(task))
+        return not (
+            self.unmet_dependencies(task)
+            or self.folder_holders(task)
+            or self.has_open_tab(task)
+            or self.has_running_verification(task)
+        )
 
     def claim_launch(self, seen: Mapping[str, Any], agent_session_id: Optional[str]) -> Optional[sqlite3.Row]:
         with self._write():

@@ -642,6 +642,28 @@ class RetryAndCancel(EngineCase):
         self.assertEqual(len(self.rex.tabs), 1)
         self.assertIn("DB を起動した", self.tab(task_id).command[-1])
 
+    def test_retry_waits_until_the_previous_verification_has_stopped(self):
+        for edits in (True, False):
+            with self.subTest(edits=edits):
+                running = set()
+                self.engine.spawn = lambda home, number: running.add(number) or self.store.claim_verification(number, 1)
+                self.engine.is_running = lambda home, number: number in running
+                task_id = self.add_task(edits=edits, verify="make test")
+                self.drive()
+                self.complete(task_id)
+                self.work(task_id)
+                self.report(task_id, "fail", "やはり壊れていた")
+                self.drive()
+                self.store.retry(self.store.task(task_id), None)
+                self.drive(5)
+                self.assertEqual((self.state(task_id), self.store.task(task_id)["attempt"]), (model.WAITING, 1))
+                self.assertIsNone(self.tab(task_id))
+                running.clear()
+                self.drive()
+                self.assertEqual((self.state(task_id), self.store.task(task_id)["attempt"]), (model.RUNNING, 2))
+                self.store.cancel(task_id)
+                self.drive()
+
     def test_the_folder_is_held_until_the_tab_of_the_finished_worker_is_closed(self):
         approved, cancelled = self.add_task("approved"), self.add_task("cancelled")
         last = self.add_task("last")
