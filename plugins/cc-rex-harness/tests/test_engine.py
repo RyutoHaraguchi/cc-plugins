@@ -50,7 +50,7 @@ class HappyPath(EngineCase):
         self.complete(task_id)
         self.assertEqual(self.deliver(), [(task_id, model.APPROVAL)])
         self.assertIsNotNone(self.tab(task_id))
-        self.store.approve(task_id)
+        self.approve(task_id)
         self.drive()
         self.assertIsNone(self.tab(task_id))
 
@@ -58,7 +58,7 @@ class HappyPath(EngineCase):
         task_id = self.add_task()
         self.drive()
         self.complete(task_id)
-        self.store.reject(task_id, "見出しがない")
+        self.reject(task_id, "見出しがない")
         self.drive()
         self.assertEqual(self.tab(task_id).received, ["見出しがない"])
         self.complete(task_id)
@@ -328,7 +328,7 @@ class Verification(EngineCase):
         self.drive()
         for _ in range(3):
             self.complete(task_id)
-        self.store.reject(task_id, "方針を変える")
+        self.reject(task_id, "方針を変える")
         self.drive()
         self.assertEqual(self.tab(task_id).received[-1], "方針を変える")
         for _ in range(2):
@@ -462,7 +462,7 @@ class Dependencies(EngineCase):
         self.report(first, body="原因は parse_date")
         self.rest(first)
         if self.store.task(first)["state"] == model.APPROVAL:
-            self.store.approve(first)
+            self.approve(first)
         self.drive(2)
         text = self.tab(second).command[-1]
         self.assertIn("前のタスクの報告: 調査", text)
@@ -616,7 +616,7 @@ class SendRecovery(EngineCase):
         task_id = self.add_task()
         self.drive()
         self.complete(task_id)
-        self.store.reject(task_id, "直す")
+        self.reject(task_id, "直す")
         self.rex.fail_at["send"] = RexNotFound("gone")
         self.drive()
         self.assertEqual(self.state(task_id), (model.ATTENTION, model.EXITED))
@@ -670,7 +670,7 @@ class RetryAndCancel(EngineCase):
         self.drive()
         self.complete(approved)
         for task_id, end, following in (
-            (approved, self.store.approve, cancelled),
+            (approved, self.approve, cancelled),
             (cancelled, self.store.cancel, last),
         ):
             with self.subTest(self.store.task(task_id)["name"]):
@@ -685,7 +685,7 @@ class RetryAndCancel(EngineCase):
         task_id = self.add_task()
         self.drive()
         self.complete(task_id)
-        self.store.approve(task_id)
+        self.approve(task_id)
         self.rex.fail_at["close"] = RexError("閉じられない")
         self.drive()
         self.assertIsNotNone(self.tab(task_id))

@@ -147,7 +147,7 @@ class Dependencies(StoreCase):
         self.launch(task_id)
         self.import_report(task_id)
         self.store.finish_turn(self.store.task(task_id))
-        self.store.approve(task_id)
+        self.approve(task_id)
         self.close_tab(task_id)
 
     def unmet(self, task_id):
@@ -278,8 +278,8 @@ class Commands(StoreCase):
         task_id = self.add_task()
         for action in (
             lambda: self.store.answer(task_id, "x"),
-            lambda: self.store.approve(task_id),
-            lambda: self.store.reject(task_id, "x"),
+            lambda: self.store.check_approve(task_id),
+            lambda: self.store.check_reject(task_id),
             lambda: self.store.check_retry(task_id),
         ):
             with self.assertRaises(Conflict):

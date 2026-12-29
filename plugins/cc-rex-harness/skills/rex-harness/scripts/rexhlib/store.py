@@ -655,26 +655,38 @@ class Store:
             self._move(task_id, model.RUNNING)
             self._queue_input(task, body)
 
-    def check_approve(self, task_id: str) -> sqlite3.Row:
+    def _delivered_request(
+        self, task_id: str, seen: Optional[Mapping[str, Any]], action: str, *kinds: str
+    ) -> sqlite3.Row:
         task = self.task(task_id)
-        self._require(task, task["state"] == model.APPROVAL, "承認")
-        return task
+        kind = task["reason"] or task["state"]
+        self._require(task, kind in kinds, action)
+        request = self._one(
+            "SELECT * FROM notices WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1", task_id, kind
+        )
+        if request["delivered_at"] is None or (seen and seen["id"] != request["id"]):
+            raise Conflict(
+                f"task {task_id} に、まだ読んでいない新しい通知があります。wait を動かし、その内容を確かめてから判断してください"
+            )
+        return request
 
-    def approve(self, task_id: str) -> None:
+    def check_approve(self, task_id: str, seen: Optional[Mapping[str, Any]] = None) -> sqlite3.Row:
+        return self._delivered_request(task_id, seen, "承認", model.APPROVAL)
+
+    def approve(self, seen: Mapping[str, Any]) -> None:
         with self._write():
-            self._move(self.check_approve(task_id)["id"], model.DONE)
+            self.check_approve(seen["task_id"], seen)
+            self._move(seen["task_id"], model.DONE)
 
-    def check_reject(self, task_id: str) -> sqlite3.Row:
-        task = self.task(task_id)
-        allowed = task["state"] == model.APPROVAL or task["reason"] == model.VERIFY_FAILED
-        self._require(task, allowed, "差し戻し")
-        return task
+    def check_reject(self, task_id: str, seen: Optional[Mapping[str, Any]] = None) -> sqlite3.Row:
+        return self._delivered_request(task_id, seen, "差し戻し", model.APPROVAL, model.VERIFY_FAILED)
 
-    def reject(self, task_id: str, body: str) -> None:
+    def reject(self, seen: Mapping[str, Any], body: str) -> None:
         with self._write():
-            task = self.check_reject(task_id)
-            self._db.execute("UPDATE tasks SET rejections = 0 WHERE id = ?", (task_id,))
-            self._move(task_id, model.RUNNING)
+            self.check_reject(seen["task_id"], seen)
+            task = self.task(seen["task_id"])
+            self._db.execute("UPDATE tasks SET rejections = 0 WHERE id = ?", (task["id"],))
+            self._move(task["id"], model.RUNNING)
             self._queue_input(task, body)
 
     def check_retry(self, task_id: str) -> sqlite3.Row:

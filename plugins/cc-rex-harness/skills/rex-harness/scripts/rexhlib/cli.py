@@ -421,21 +421,22 @@ def _answer(ctx: Context, args: argparse.Namespace) -> None:
 
 
 def _approve(ctx: Context, args: argparse.Namespace) -> None:
-    task = ctx.store.check_approve(args.task)
+    request, task = ctx.store.check_approve(args.task), ctx.store.task(args.task)
     if engine.observe_worker(ctx.store, ctx.rex, task).state in model.ACTIVE:
         raise Conflict(
             f"task {task['id']} の worker がまだ動いています。wait を動かすと、ターンが終わってからもう一度承認を求めます"
         )
     _take_reports_first(ctx, task)
-    ctx.store.approve(args.task)
+    ctx.store.approve(request)
     _close_tab(ctx, task)
     _confirm(ctx, args.task, "を承認しました")
 
 
 def _reject(ctx: Context, args: argparse.Namespace) -> None:
     text = prompt.rejection(_text(args))
-    _take_reports_first(ctx, ctx.store.check_reject(args.task))
-    ctx.store.reject(args.task, text)
+    request = ctx.store.check_reject(args.task)
+    _take_reports_first(ctx, ctx.store.task(args.task))
+    ctx.store.reject(request, text)
     _confirm(ctx, args.task, "を差し戻しました。wait が worker に届けます")
 
 

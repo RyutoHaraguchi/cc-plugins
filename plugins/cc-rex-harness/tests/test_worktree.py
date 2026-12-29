@@ -44,6 +44,7 @@ class WorktreeCase(test_cli.CliCase):
         self.drive()
         self.complete(task_id)
         self.assertEqual(self.state(task_id), model.APPROVAL)
+        self.read_request(task_id)
         self.ok("approve", task_id)
         self.drive()
 
@@ -227,6 +228,7 @@ class Integration(WorktreeCase):
         for part, name in zip(parts, ("a", "b")):
             commit(self.place(name), f"work-{name}")
             self.complete(part)
+            self.read_request(part)
             self.ok("approve", part)
             self.drive()
             self.assertIn((part, model.INTEGRATE), self.deliver())
@@ -283,6 +285,7 @@ class Removal(WorktreeCase):
     def test_refused_while_the_tab_of_the_finished_worker_is_open(self):
         self.complete(self.task_id)
         self.rex.fail_at["close"] = RexError("閉じられない")
+        self.read_request(self.task_id)
         self.ok("approve", self.task_id)
         self.assertEqual(self.remove(), 3)
         self.drive()

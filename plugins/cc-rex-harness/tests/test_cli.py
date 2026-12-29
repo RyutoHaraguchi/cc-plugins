@@ -206,6 +206,48 @@ class Flow(CliCase):
                     self.assertEqual([(n["kind"], n["body"]) for n in self.wait()["notices"]], [(told, "二つ目")])
                     self.ok("cancel", task_id)
 
+    def test_a_decision_is_refused_for_a_request_that_appeared_after_the_one_main_read(self):
+        read = inbox.read
+        for command in (["approve"], ["reject", "直す"]):
+            for told in (False, True):
+                with self.subTest(command=command[0], told=told):
+                    self.run_id = self.add_run()
+                    self.engine = self.start_engine()
+                    task_id = self.add("--read-only")
+                    self.wait(self.tell(task_id, "done", "一つ目"))
+                    self.send(task_id, "done", "二つ目")
+
+                    def wait_meanwhile(*args, told=told):
+                        with mock.patch.object(inbox, "read", read):
+                            self.wait() if told else self.drive(8)
+                        return read(*args)
+
+                    with mock.patch.object(inbox, "read", wait_meanwhile):
+                        self.assertEqual(self.rexh(command[0], task_id, *command[1:])[0], 3)
+                    self.assertIn("wait", self.err)
+                    self.assertEqual(self.state(task_id), model.APPROVAL)
+                    self.assertEqual([n["body"] for n in self.wait()["notices"]], [] if told else ["二つ目"])
+                    self.ok(command[0], task_id, *command[1:])
+
+    def test_a_request_not_yet_delivered_cannot_be_decided(self):
+        approval, failing = self.add("--read-only"), self.add("--read-only", "--verify", "make test")
+        self.exit_codes = [1, 1, 1]
+        self.drive()
+        for _ in range(3):
+            self.complete(failing)
+        self.complete(approval)
+        commands = (["approve", approval], ["reject", approval, "直す"], ["reject", failing, "直す"])
+        before = [self.state(approval), self.state(failing)]
+        self.assertEqual(before, [model.APPROVAL, (model.ATTENTION, model.VERIFY_FAILED)])
+        for command in commands:
+            with self.subTest(command):
+                self.assertEqual(self.rexh(*command)[0], 3)
+                self.assertIn("wait", self.err)
+        self.assertEqual([self.state(approval), self.state(failing)], before)
+        self.wait()
+        self.ok("approve", approval)
+        self.ok("reject", failing, "直す")
+
     def test_a_report_accepted_during_the_command_is_recorded_and_told(self):
         for command, before, state in (
             (["approve"], "done", model.DONE),
