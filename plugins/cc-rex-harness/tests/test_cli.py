@@ -133,6 +133,15 @@ class Flow(CliCase):
 
 
 class Waiting(CliCase):
+    def test_a_notice_says_whether_to_restart_wait_first(self):
+        asking = self.add("--read-only")
+        outcome = self.wait(lambda: None, self.tell(asking, "ask"))
+        self.assertEqual((outcome["outcome"], outcome["others_progress"]), ("notices", False))
+        self.ok("answer", asking, "はい")
+        self.add("--read-only", name="other")
+        outcome = self.wait(lambda: None, self.tell(asking, "ask"))
+        self.assertEqual((outcome["outcome"], outcome["others_progress"]), ("notices", True))
+
     def test_a_second_wait_is_refused(self):
         self.add()
         with open(self.store.home / "locks" / f"wait-{self.run_id}.lock", "a") as lock:

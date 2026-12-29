@@ -32,6 +32,7 @@ class Outcome(NamedTuple):
     kind: str
     notices: Sequence[Mapping[str, Any]] = ()
     error: str = ""
+    others_progress: bool = False
 
 
 def agent_command(task: Mapping[str, Any], attempt: Mapping[str, Any], reports: Path, text: str) -> list[str]:
@@ -92,7 +93,8 @@ class Engine:
     def outcome(self) -> Optional[Outcome]:
         notices = self.store.undelivered_notices(self.run_id)
         if notices:
-            return Outcome(NOTICES, notices)
+            others_progress = any(self._can_progress(task) for task in self.store.tasks(self.run_id))
+            return Outcome(NOTICES, notices, others_progress=others_progress)
         if self.rex_failing_since is not None:
             if self.clock.now() - self.rex_failing_since >= REX_FAILURE_SECONDS:
                 return Outcome(REX_UNAVAILABLE, error=self.rex_error)

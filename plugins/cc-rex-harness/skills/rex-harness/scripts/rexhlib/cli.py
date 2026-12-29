@@ -238,6 +238,7 @@ def _outcome_data(
         "run": run["id"],
         "outcome": outcome.kind,
         "error": outcome.error or None,
+        "others_progress": outcome.others_progress,
         "notices": notices,
         "tasks": [_task_data(store, task) for task in tasks],
     }
@@ -258,7 +259,12 @@ def _outcome_text(
         return f"{title}: 進められるタスクがない\n\n" + ("\n".join(unresolved) or "  タスクが登録されていない")
     notices = "\n\n".join(_notice_text(notice) for notice in outcome.notices)
     states = "\n".join(_task_text(store, task) for task in tasks)
-    return f"{title}: main の対応が必要\n\n{notices}\n\n現在の状態:\n{states}"
+    order = (
+        "ほかのタスクが進むので、先に wait を裏で起動し直してから対応する"
+        if outcome.others_progress
+        else "ほかに進むタスクはないので、対応してから wait を裏で起動し直す"
+    )
+    return f"{title}: main の対応が必要。{order}\n\n{notices}\n\n現在の状態:\n{states}"
 
 
 def _notice_text(notice: Mapping[str, Any]) -> str:
