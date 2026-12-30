@@ -1,0 +1,9 @@
+{
+  "name": "cc-rex-harness",
+  "description": "rex のタブで claude / codex の worker を動かし、依存関係・検証・質問と回答・後片付けを main の agent が指揮する",
+  "version": "0.1.0",
+  "author": {
+    "name": "ryutoharaguchi"
+  },
+  "keywords": ["rex", "orchestration", "worker", "codex", "worktree"]
+}
