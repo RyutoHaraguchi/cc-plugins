@@ -239,6 +239,18 @@ class Interrupted(LogsCase):
         self.clean(warnings=1)
         self.assertEqual(log.read_bytes(), numbered(1000))
 
+    def test_a_cleanup_lock_that_cannot_be_opened_is_a_warning_and_the_wait_goes_on(self):
+        _, log = self.finish()
+        self.clock.time += 30 * DAY
+        lock = self.store.home / "locks" / "cleanup.lock"
+        lock.mkdir()
+        self.clean(warnings=1)
+        self.assertIn(str(lock), self.err)
+        self.assertTrue(log.exists())
+        lock.rmdir()
+        self.clean()
+        self.assertFalse(log.exists())
+
 
 class Together(LogsCase):
     def test_simultaneous_cleanings_have_no_errors_or_warnings(self):

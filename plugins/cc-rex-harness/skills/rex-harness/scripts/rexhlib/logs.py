@@ -60,7 +60,12 @@ def _keep_days(home: Path) -> int:
 
 
 def clean(store: Store) -> list[str]:
-    with open(store.home / "locks" / "cleanup.lock", "a") as lock:
+    lock_path = store.home / "locks" / "cleanup.lock"
+    try:
+        lock = open(lock_path, "a")
+    except OSError as error:
+        return [f"{lock_path} を開けないため、検証ログを片付けずに続けます: {error.strerror}"]
+    with lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
