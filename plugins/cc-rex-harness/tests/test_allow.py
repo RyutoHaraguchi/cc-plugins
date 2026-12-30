@@ -47,7 +47,7 @@ class AllowCase(WorktreeCase):
             task["agent"] == "codex" if trusting is None else trusting,
         )
         self.tab(task_id).terminal = terminal
-        self.prompt(task_id, "trust this folder")
+        self.prompt(task_id, {"claude": "trust this folder", "codex": "startup/trust"}[task["agent"]])
         return terminal
 
     def told(self, task_id, **screen):
@@ -191,6 +191,16 @@ class RefusedBeforeAnyKey(AllowCase):
                 self.refused_without_a_key(task_id, self.told(task_id, form=form), "画面")
                 self.ok("cancel", task_id)
 
+    def test_trust_text_shown_by_another_kind_of_prompt(self):
+        for agent in ("claude", "codex"):
+            with self.subTest(agent):
+                task_id = self.begin(agent=agent)
+                terminal = self.show(task_id)
+                self.prompt(task_id, "approve Bash: cat notes")
+                self.wait()
+                self.refused_without_a_key(task_id, terminal)
+                self.ok("cancel", task_id)
+
     def test_a_subfolder_whose_repository_would_be_trusted(self):
         task_id = self.begin()
         terminal = self.told(task_id)
@@ -255,6 +265,21 @@ class RefusedAfterTheFirstLook(AllowCase):
                     self.refused(task_id, "enter")
                     self.assertNotIn("enter", terminal.keys)
                     self.ok("cancel", task_id)
+
+    def test_the_screen_is_the_last_thing_checked_before_each_key(self):
+        for agent, keys in (("claude", ["down", "enter"]), ("codex", ["enter"])):
+            with self.subTest(agent):
+                task_id = self.begin(agent=agent)
+                terminal = self.told(task_id)
+                calls = []
+                observe, capture, press = self.rex.observe, terminal.capture, terminal.press
+                self.rex.observe = lambda block: (calls.append("status"), observe(block))[1]
+                terminal.capture = lambda: (calls.append("screen"), capture())[1]
+                terminal.press = lambda key: (calls.append(key), press(key))[1]
+                self.ok("allow", task_id)
+                self.rex.observe = observe
+                self.assertEqual([calls[calls.index(key) - 2 : calls.index(key)] for key in keys], [["status", "screen"]] * len(keys))
+                self.ok("cancel", task_id)
 
     def test_enter_is_never_pressed_while_the_refusal_is_selected(self):
         for agent in ("claude", "codex"):

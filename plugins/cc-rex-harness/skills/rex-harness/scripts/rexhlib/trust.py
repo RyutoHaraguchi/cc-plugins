@@ -34,6 +34,7 @@ CODEX_BODY = _flowing(
     " Continue only if you trust these files. Your trust decision will be saved."
 )
 
+REX_MESSAGES = {"claude": "trust this folder", "codex": "startup/trust"}
 FORMS = {
     "claude": (
         Form(
@@ -44,7 +45,7 @@ FORMS = {
         Form(
             re.compile(
                 r"^ Trust this (?P<what>repository)\?\n\n"
-                rf"(?P<scope>(?: │ .+\n)+?) │ Opened from (?P<opened>.+\n(?: │ .+\n)*){CLAUDE_REST}",
+                rf"(?P<scope>(?: │ .+\n)+?) │ Opened from(?: |\n │ )(?P<opened>.+\n(?: │ .+\n)*){CLAUDE_REST}",
                 re.MULTILINE,
             ),
             margin=" │ ",

@@ -59,6 +59,25 @@ CODEX_WORKTREE = CODEX_FOLDER.replace(
 
 
 class Read(unittest.TestCase):
+    def test_claude_breaks_the_line_before_a_path_that_fits_the_next_one(self):
+        screen = """
+ Trust this repository?
+
+ │ /work/third
+ │ Opened from
+ │ /work/third.rexh/wt/claude
+
+ Files here can run code without asking. Learn more
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ enter to confirm · esc to cancel
+"""
+        self.assertEqual(
+            trust.read("claude", screen), trust.TrustPrompt("/work/third.rexh/wt/claude", "/work/third", "down")
+        )
+
     def test_measured_screens(self):
         run, worktree = "/path/to/run", "/path/to/run.rexh/wt/name"
         for agent, screen, expected in (

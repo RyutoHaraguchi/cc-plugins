@@ -252,8 +252,6 @@ class Engine:
         watched = task["state"] != model.ATTENTION or task["reason"] in model.RESUMES_ON
         observed = self._observe(task) if watched else model.Observation(model.QUIET)
         if import_reports(self.store, task):
-            if task["state"] != model.RUNNING:
-                return
             task = self.store.task(task["id"])
         attempt = self.store.attempt(task["id"], task["attempt"])
         report = self.store.pending_report(task)

@@ -23,7 +23,8 @@ plugins/cc-rex-harness/
   skills/rex-harness/scripts/rexhlib/
     model.py      状態、遷移表、判断だけの純粋な関数
     store.py      SQLite。書き込みはすべて BEGIN IMMEDIATE の 1 トランザクション
-    rexio.py      rex の CLI を呼ぶ薄い層（launch / status / send / close）
+    rexio.py      rex の CLI を呼ぶ薄い層（launch / status / send / press / capture / close）
+    trust.py      信頼の確認画面の形。文字列を受けて型を返す純粋な関数
     engine.py     1 回分の tick。store と rexio と時計を受け取る
     verify.py     検証の子プロセス
     prompt.py     依頼文の組み立て
@@ -47,7 +48,7 @@ Python 3.9 以上（/usr/bin/python3 で動くこと）。外部パッケージ�
 | reports | id, task_id, attempt, kind（done / ask / fail）, body, handled_at, told_at |
 | outbox | id, task_id, attempt, body, state（queued / sending / sent） |
 | verifications | id, task_id, attempt, pid, started_at, exit_code, timed_out, log_path, finished_at |
-| notices | id, run_id, task_id, kind, body, created_at, delivered_at |
+| notices | id, run_id, task_id, kind, body, prompt（確認の記録）, created_at, delivered_at, allowed_at |
 
 タスクの状態は 1 つの列だけで表し、真偽値を並べない。
 
@@ -65,7 +66,7 @@ Python 3.9 以上（/usr/bin/python3 で動くこと）。外部パッケージ�
 - **報告は現在の試行だけ受け付ける。** 古い試行の報告は終了コード 3 で拒否する。`asking`、`verifying`、`approval`、`attention` に新しい報告が届いたら `running` に戻して扱う。
 - **検証は worker のターンが終わってから。** 子プロセスを別セッションで起動し、`wait` が終了しても続ける。子が `locks/verify.lock` を flock で取り、制限時間を守り、結果を台帳に書く。時間切れでは孫まで含めて止める。検証コマンドは、プロセスを台帳に記録してから走らせる。子が結果なしで消えていたら、もう一度検証する。待ち時間は制限時間に含めない。
 - **`wait` は run ごとに 1 つ。** `locks/wait-<run>.lock` を flock で取る。取れなければ終了コード 4。
-- **通知は届くまで消さない。** 出力してから `delivered_at` を書く。
+- **通知は届くまで消さない。** 出力してから `delivered_at` を書く。確認待ちの通知は、その確認が画面に出ている間だけ届ける。
 - **フォルダは、完了した worker のタブが閉じ、検証のプロセスが止まるまで空かない。**
 - **branch は最初に登録した run のもの。** 別の run や、違う `--base` での登録は拒否する。
 - **worker が書いた文章は引用として渡す。** 前のタスクの報告と、前回の試行の失敗内容が対象。
@@ -74,6 +75,9 @@ Python 3.9 以上（/usr/bin/python3 で動くこと）。外部パッケージ�
 
 - `verifying` と `approval` でもタブを見る。作業が再開したら検証を止めて `running` に戻す。先の `done` は有効で、ターンが終われば検証か承認をやり直す。worker が動いている間の `approve` は終了コード 3。
 - `blocked` は `done` の報告では解除しない。
+- 確認は rex の記録の `updated_at`、`id`、`msg` で見分ける。違う確認が出たら伝え直し、同じ確認は `wait` をやり直しても 1 回だけ伝える。
+- `attention` でも、理由ごとの再開条件に当てはまる状態を見ている間は、進むタスクとして数える。
+- `allow` は 1 つの確認につき 1 回だけ操作し、キーを送る前に台帳へ記録する。タスクの状態は変えない。
 - 状態を決めた後に新しい報告が取り込まれていたら、その決定は使わず、次の周回で決め直す。
 - `answer`、`approve`、`reject` は、`wait` が main に届けた最新の依頼にだけ効く。新しい依頼があれば終了コード 3。
 - 試行が終わるとき（`cancel`、`retry`、完了）、main に伝えていない報告は、同じトランザクションで `report_late` の通知にする。検証が合否を決めた `done` は除く。
@@ -118,6 +122,7 @@ rexh approve TASK
 rexh reject TASK (TEXT | --file F)
 rexh retry TASK [--note TEXT]
 rexh cancel TASK
+rexh allow TASK                   フォルダの信頼の確認に答える
 rexh integrated TASK [--into TASK]...   省略時は、通知が届いた、まだ始まっていない後続すべて
 rexh worktree rm TASK [--discard-ignored]
 rexh done|fail|ask --task T --attempt N (TEXT | --file F)

@@ -192,6 +192,15 @@ class Blocked(EngineCase):
         self.prompt(task_id, message)
         return task_id
 
+    def test_a_second_prompt_is_told_even_if_a_report_arrived_with_it(self):
+        task_id = self.prompted("rm を許可?")
+        self.told()
+        self.report(task_id)
+        self.prompt(task_id, "mv を許可?")
+        self.engine = self.start_engine()
+        outcome = self.engine.wait()
+        self.assertEqual([(row["kind"], row["body"]) for row in outcome.notices], [(model.BLOCKED, "確認の内容: mv を許可?")])
+
     def test_a_second_prompt_is_told_even_if_no_work_was_seen_between_them(self):
         for restarted in (False, True):
             with self.subTest(restarted=restarted):

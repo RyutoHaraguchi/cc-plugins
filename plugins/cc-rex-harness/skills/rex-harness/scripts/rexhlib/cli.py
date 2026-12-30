@@ -469,13 +469,15 @@ def _accept_trust(ctx: Context, task: Mapping[str, Any]) -> None:
 
     if not is_open():
         raise Conflict("main に伝えた確認は、もう出ていません。wait を動かすと、いまの状態が分かります")
+    if ctx.rex.observe(block_id).message != trust.REX_MESSAGES[task["agent"]]:
+        raise Conflict("フォルダの信頼を求める確認ではありません")
     found = on_screen()
     _check_trust(ctx.store.run(task["run_id"])["cwd"], task, found)
     ctx.store.begin_allow(request)
     if found.select_key:
         ctx.rex.press(block_id, found.select_key)
     selected = found._replace(select_key=None)
-    if not _comes_true(ctx.clock, lambda: on_screen() == selected and is_open()):
+    if not _comes_true(ctx.clock, lambda: on_screen() == selected and is_open() and on_screen() == selected):
         raise Conflict("同じ確認で「信頼する」が選ばれたことを確かめられません。enter は押していません")
     ctx.rex.press(block_id, "enter")
     if not _comes_true(ctx.clock, lambda: not is_open()):
