@@ -854,6 +854,33 @@ class Wait(EngineCase):
         self.deliver()
         self.assertEqual(self.engine.wait().kind, engine_module.STALLED)
 
+    def left_open(self, state, reason):
+        task_id = self.add_task(verify="make test")
+        self.drive()
+        self.work(task_id)
+        self.report(task_id)
+        self.tab(task_id).state = state
+        self.drive(660)
+        self.assertEqual(self.deliver(), [(task_id, reason)])
+        self.engine = self.start_engine()
+        self.limit_wait(30)
+        return task_id
+
+    def assert_settled_by_the_next_wait(self, task_id):
+        self.tab(task_id).state = model.QUIET
+        self.assertEqual((self.engine.wait().kind, self.state(task_id)), (engine_module.ALL_DONE, model.DONE))
+
+    def test_a_prompt_answered_while_nobody_waited_is_settled_by_the_next_wait(self):
+        self.assert_settled_by_the_next_wait(self.left_open(model.BLOCKED, model.BLOCKED))
+
+    def test_a_turn_that_ended_while_nobody_waited_is_settled_by_the_next_wait(self):
+        self.assert_settled_by_the_next_wait(self.left_open(model.WORKING, model.TURN_OPEN))
+
+    def test_stalls_at_once_while_the_prompt_is_still_open(self):
+        self.left_open(model.BLOCKED, model.BLOCKED)
+        started = self.clock.now()
+        self.assertEqual((self.engine.wait().kind, self.clock.now()), (engine_module.STALLED, started))
+
     def test_waits_for_another_run_unless_it_needs_its_main(self):
         other_run = self.add_run()
         holder = self.add_task("holder", run_id=other_run)

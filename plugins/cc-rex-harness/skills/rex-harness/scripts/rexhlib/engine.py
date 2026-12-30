@@ -135,6 +135,8 @@ class Engine:
             return True
         if task["state"] == model.ASKING:
             return self._last_observed(task)[0] == model.WORKING
+        if task["state"] == model.ATTENTION:
+            return self._last_observed(task)[0] in model.RESUMES_ON.get(task["reason"], ())
         if task["state"] != model.WAITING or self.store.unmet_dependencies(task):
             return False
         return all(

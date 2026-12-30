@@ -176,6 +176,17 @@ class RexTabs(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(self.wait()["outcome"], "all_done")
 
+    def test_a_confirmation_answered_and_finished_while_no_wait_runs(self):
+        script = [
+            *[WORKING, ["sleep", 1.5], ["status", "blocked", "rm を許可?"], ["read", "received"]],
+            *[WORKING, ["report", "done", "できた"], RESTING, ["append", "finished", "1"]],
+        ]
+        task_id = self.add("blocked", script, "--verify", "true")
+        self.assertEqual(self.notices(), [(task_id, "blocked")])
+        Rex().send(self.open_tabs()[0], "y")
+        self.eventually(lambda: (self.repo / "finished").exists())
+        self.assertEqual(self.wait()["outcome"], "all_done")
+
     def test_a_confirmation_after_the_report_is_announced_once(self):
         script = [
             *[WORKING, ["sleep", 1.5], ["report", "done", "できた"], ["status", "blocked", "rm を許可?"]],
