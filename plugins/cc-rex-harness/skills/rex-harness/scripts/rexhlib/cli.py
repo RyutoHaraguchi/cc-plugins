@@ -8,9 +8,9 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional, Sequence
 
-from . import engine, inbox, model, prompt, verify, worktree
+from . import engine, inbox, model, prompt, trust, verify, worktree
 from .rexio import Rex, RexError
 from .store import BranchTaken, Conflict, NotFound, Stale, Store, default_home
 
@@ -20,13 +20,16 @@ EXIT_CONFLICT = 3
 EXIT_ALREADY_WAITING = 4
 LOCK_ATTEMPTS = 5
 LOCK_RETRY_SECONDS = 0.1
+SCREEN_SECONDS = 5.0
+SCREEN_POLL_SECONDS = 0.2
 PASSED_ENVIRONMENT = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
 
 HINTS = {
     model.ASK: "rexh answer {id} '<回答>'",
     model.APPROVAL: "成果を確かめて rexh approve {id} か rexh reject {id} '<理由>'",
     model.INTEGRATE: "取り込んだら rexh integrated {id}",
-    model.BLOCKED: "タブ「{name}」でユーザーが答えると続く。続けられなければ rexh retry {id} か rexh cancel {id}",
+    model.BLOCKED: "フォルダの信頼を求める確認なら rexh allow {id} を試せる。それ以外と、allow が断った確認は、"
+    "タブ「{name}」でユーザーが答えると続く。続けられなければ rexh retry {id} か rexh cancel {id}",
     model.TURN_OPEN: "タブ「{name}」を確かめる。続けられなければ rexh retry {id} か rexh cancel {id}",
     model.VERIFY_FAILED: "rexh reject {id} '<直し方>'、rexh retry {id}、rexh cancel {id} のどれか",
     model.DEPENDENCY_CANCELLED: "rexh cancel {id}（必要なら依存先を変えて登録し直す）",
@@ -443,6 +446,60 @@ def _reject(ctx: Context, args: argparse.Namespace) -> None:
     _confirm(ctx, args.task, "を差し戻しました。wait が worker に届けます")
 
 
+def _allow(ctx: Context, args: argparse.Namespace) -> None:
+    task = ctx.store.task(args.task)
+    try:
+        _accept_trust(ctx, task)
+    except Conflict as refusal:
+        raise Conflict(f"{refusal}\nタブ「{task['name']}」に確認が出ていれば、ユーザーに答えてもらってください")
+    _confirm(ctx, args.task, "のフォルダの信頼に答えました。wait が動いていなければ、裏で起動してください")
+
+
+def _accept_trust(ctx: Context, task: Mapping[str, Any]) -> None:
+    request = ctx.store.check_allow(task["id"])
+    if any(entry.kind != model.READY for entry in inbox.read(ctx.store.home, task["id"], task["attempt"])):
+        raise Conflict(f"task {task['id']} の worker は、もう作業を始めています")
+    block_id = ctx.store.attempt(task["id"], task["attempt"])["block_id"]
+
+    def is_open() -> bool:
+        return ctx.rex.observe(block_id).prompt == request["prompt"]
+
+    def on_screen() -> Optional[trust.TrustPrompt]:
+        return trust.read(task["agent"], ctx.rex.capture(block_id))
+
+    if not is_open():
+        raise Conflict("main に伝えた確認は、もう出ていません。wait を動かすと、いまの状態が分かります")
+    found = on_screen()
+    _check_trust(ctx.store.run(task["run_id"])["cwd"], task, found)
+    ctx.store.begin_allow(request)
+    if found.select_key:
+        ctx.rex.press(block_id, found.select_key)
+    selected = found._replace(select_key=None)
+    if not _comes_true(ctx.clock, lambda: on_screen() == selected and is_open()):
+        raise Conflict("同じ確認で「信頼する」が選ばれたことを確かめられません。enter は押していません")
+    ctx.rex.press(block_id, "enter")
+    if not _comes_true(ctx.clock, lambda: not is_open()):
+        raise Conflict(f"enter を 1 回押しましたが、確認が {SCREEN_SECONDS:g} 秒たっても消えません")
+
+
+def _check_trust(run_cwd: str, task: Mapping[str, Any], found: Optional[trust.TrustPrompt]) -> None:
+    if found is None:
+        raise Conflict(f"画面の下端が、{task['agent']} がフォルダの信頼を求める既知の画面と一致しません")
+    if found.opened != task["workspace"] or not (task["branch"] or task["workspace"] == run_cwd):
+        raise Conflict(f"開いているフォルダ {found.opened} は、run のフォルダでも、このタスク用に作った worktree でもありません")
+    if found.scope != run_cwd:
+        raise Conflict(f"信頼する範囲が、run のフォルダ {run_cwd} ではなく {found.scope} になります")
+
+
+def _comes_true(clock: Any, check: Callable[[], bool]) -> bool:
+    limit = clock.now() + SCREEN_SECONDS
+    while not check():
+        if clock.now() >= limit:
+            return False
+        clock.sleep(SCREEN_POLL_SECONDS)
+    return True
+
+
 def _retry(ctx: Context, args: argparse.Namespace) -> None:
     task = ctx.store.check_retry(args.task)
     _take_reports_first(ctx, task)
@@ -598,6 +655,7 @@ def _parser() -> argparse.ArgumentParser:
     add_text(add_task_command("answer", _answer, "worker の質問に答える"))
     add_task_command("approve", _approve, "承認待ちのタスクを完了にする")
     add_text(add_task_command("reject", _reject, "理由を付けて同じ worker に差し戻す"))
+    add_task_command("allow", _allow, "作業前の worker が出した、run のフォルダを信頼するかの確認に「信頼する」と答える")
     add_task_command("retry", _retry, "要対応のタスクを新しい worker でやり直す").add_argument("--note", metavar="TEXT")
     add_task_command("cancel", _cancel, "worker のタブを閉じてタスクを取り消す")
     integrated = add_task_command("integrated", _integrated, "タスクの変更を後続の作業場所に取り込んだと記録する")

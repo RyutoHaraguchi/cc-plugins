@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import signal
@@ -237,6 +238,43 @@ class RexTabs(unittest.TestCase):
         for name in ("verified", "seen"):
             self.assertEqual((self.repo / name).read_text().split(), ["half", "rest"])
         self.assertEqual([row["exit_code"] for row in self.ok("show", first)["verifications"]], [None, 0])
+
+    def allow(self, task_id):
+        return subprocess.run(
+            self.command("allow", task_id), env=self.environment, capture_output=True, text=True, timeout=60
+        )
+
+    def trusting(self, form, *options):
+        keys = str(self.root / "keys")
+        script = [["confirm", form, str(self.repo), keys], *turn(["report", "done", "できた"])]
+        task_id = self.add("trust", script, "--agent", form, "--verify", "true", *options)
+        self.assertEqual(self.notices(), [(task_id, "blocked")])
+        result = self.allow(task_id)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.wait()["outcome"], "all_done")
+        return [ast.literal_eval(line) for line in Path(keys).read_text().splitlines()]
+
+    def test_allow_trusts_the_folder_of_the_run_in_the_claude_form(self):
+        self.assertEqual(self.trusting("claude"), [b"\x1b[B", b"\r"])
+
+    def test_allow_trusts_a_worktree_in_the_claude_form(self):
+        keys = self.trusting("claude", "--worktree", "feat/a-rather-long-branch-name-to-force-wrapping")
+        self.assertEqual(keys, [b"\x1b[B", b"\r"])
+
+    def test_allow_trusts_a_worktree_in_the_codex_form(self):
+        keys = self.trusting("codex", "--worktree", "feat/a-rather-long-branch-name-to-force-wrapping")
+        self.assertEqual(keys, [b"\r"])
+
+    def test_allow_leaves_a_command_confirmation_to_the_user(self):
+        keys = self.root / "keys"
+        task_id = self.add("command", [["confirm", "command", str(self.repo), str(keys)]])
+        self.assertEqual(self.notices(), [(task_id, "blocked")])
+        refused = self.allow(task_id)
+        self.assertEqual(refused.returncode, 3)
+        self.assertIn("ユーザー", refused.stderr)
+        time.sleep(1)
+        self.assertFalse(keys.exists())
+        self.assertEqual(self.ok("show", task_id)["reason"], "blocked")
 
     def start_wait(self):
         process = subprocess.Popen(

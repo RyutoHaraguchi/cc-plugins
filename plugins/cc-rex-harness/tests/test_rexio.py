@@ -97,6 +97,15 @@ class Commands(RexCase):
         self.rex.send("block:1", "- 一\n二")
         self.assertEqual(self.calls(), [[["send", "-b", "block:1"], "- 一\n二"], [["send-key", "-b", "block:1", "enter"], ""]])
 
+    def test_capture_and_press(self):
+        self.reply((["capture"], 0, " 画面\n", ""))
+        self.assertEqual(self.rex.capture("block:1"), " 画面\n")
+        self.rex.press("block:1", "down")
+        self.assertEqual(
+            [arguments for arguments, _ in self.calls()],
+            [["capture", "-b", "block:1", "--trim"], ["send-key", "-b", "block:1", "down"]],
+        )
+
     def test_find_looks_in_every_session_and_skips_closed_ones(self):
         blocks = json.dumps({"blocks": [{"block_id": "block:7", "label": "rexh:t:1"}, {"block_id": "block:8"}]})
         self.reply(

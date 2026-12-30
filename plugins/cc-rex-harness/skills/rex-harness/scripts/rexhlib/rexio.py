@@ -94,7 +94,13 @@ class Rex:
     def send(self, block_id: str, text: str) -> None:
         self._call("send", "-b", block_id, text=text)
         time.sleep(0.5)
-        self._call("send-key", "-b", block_id, "enter")
+        self.press(block_id, "enter")
+
+    def press(self, block_id: str, key: str) -> None:
+        self._call("send-key", "-b", block_id, key)
+
+    def capture(self, block_id: str) -> str:
+        return self._call("capture", "-b", block_id, "--trim")
 
     def close(self, block_id: str) -> None:
         try:

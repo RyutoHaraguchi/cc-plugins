@@ -128,6 +128,7 @@ class Tab:
     message: str = ""
     alive: bool = True
     received: list = field(default_factory=list)
+    terminal: object = None
 
     def __setattr__(self, name, value):
         if name == "state":
@@ -194,6 +195,14 @@ class FakeRex:
             raise RexNotFound(block_id)
         self.tabs[block_id].received.append(text)
         self._leave("send")
+
+    def capture(self, block_id):
+        self._enter("capture")
+        return self.tabs[block_id].terminal.capture()
+
+    def press(self, block_id, key):
+        self._enter("press")
+        self.tabs[block_id].terminal.press(key)
 
     def close(self, block_id):
         self._enter("close")

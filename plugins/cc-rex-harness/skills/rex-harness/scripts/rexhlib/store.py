@@ -13,7 +13,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequenc
 from . import model
 from .inbox import Entry
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SCHEMA = f"""
 CREATE TABLE runs (
   id TEXT PRIMARY KEY CHECK (id NOT GLOB '*[^a-z0-9]*'),
@@ -119,6 +119,7 @@ CREATE TABLE notices (
   prompt TEXT,
   created_at REAL NOT NULL,
   delivered_at REAL,
+  allowed_at REAL,
   CHECK ((kind = '{model.BLOCKED}') = (prompt IS NOT NULL))
 );
 CREATE INDEX notices_undelivered ON notices(run_id) WHERE delivered_at IS NULL;
@@ -741,6 +742,21 @@ class Store:
             self._db.execute("UPDATE tasks SET rejections = 0 WHERE id = ?", (task["id"],))
             self._move(task["id"], model.RUNNING)
             self._queue_input(task, body)
+
+    def check_allow(self, task_id: str, seen: Optional[Mapping[str, Any]] = None) -> sqlite3.Row:
+        request = self._delivered_request(task_id, seen, "許可", model.BLOCKED)
+        task = self.task(task_id)
+        reported = any(report["attempt"] == task["attempt"] for report in self.reports(task_id))
+        if reported or self.attempt(task_id, task["attempt"])["turn"] != model.STARTING:
+            raise Conflict(f"task {task_id} の worker は、もう作業を始めています")
+        if request["allowed_at"] is not None:
+            raise Conflict(f"task {task_id} のこの確認には、allow が一度操作しています。もう一度は操作しません")
+        return request
+
+    def begin_allow(self, seen: Mapping[str, Any]) -> None:
+        with self._write():
+            self.check_allow(seen["task_id"], seen)
+            self._db.execute("UPDATE notices SET allowed_at = ? WHERE id = ?", (self.now(), seen["id"]))
 
     def check_retry(self, task_id: str) -> sqlite3.Row:
         task = self.task(task_id)
