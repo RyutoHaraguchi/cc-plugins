@@ -187,6 +187,24 @@ class RexTabs(unittest.TestCase):
         self.eventually(lambda: (self.repo / "finished").exists())
         self.assertEqual(self.wait()["outcome"], "all_done")
 
+    def test_a_second_confirmation_is_told_even_if_no_wait_saw_the_work_between(self):
+        script = [
+            *[WORKING, ["sleep", 1.5], ["status", "blocked", "rm を許可?"], ["read", "first"]],
+            *[WORKING, ["status", "blocked", "mv を許可?"], ["append", "asked", "1"], ["read", "second"]],
+            *turn(["report", "done", "できた"]),
+        ]
+        task_id = self.add("blocked", script, "--verify", "true")
+        self.assertEqual([notice["body"] for notice in self.wait()["notices"]], ["確認の内容: rm を許可?"])
+        Rex().send(self.open_tabs()[0], "y")
+        self.eventually(lambda: (self.repo / "asked").exists())
+        self.assertEqual([notice["body"] for notice in self.wait()["notices"]], ["確認の内容: mv を許可?"])
+        self.assertEqual(self.ok("show", task_id)["detail"], "確認の内容: mv を許可?")
+        self.assertEqual(self.wait()["outcome"], "stalled")
+        Rex().send(self.open_tabs()[0], "y")
+        self.eventually(lambda: (self.repo / "second").exists())
+        time.sleep(0.5)
+        self.assertEqual(self.wait()["outcome"], "all_done")
+
     def test_a_confirmation_after_the_report_is_announced_once(self):
         script = [
             *[WORKING, ["sleep", 1.5], ["report", "done", "できた"], ["status", "blocked", "rm を許可?"]],

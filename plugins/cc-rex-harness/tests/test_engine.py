@@ -181,6 +181,89 @@ class Blocked(EngineCase):
         self.drive(2)
         self.assertEqual(self.notices(), [(task_id, model.BLOCKED)])
 
+    def told(self):
+        outcome = self.engine.wait()
+        self.store.mark_delivered([notice["id"] for notice in outcome.notices])
+        return outcome.kind, [notice["body"] for notice in outcome.notices]
+
+    def prompted(self, message):
+        task_id = self.add_task(verify="make test")
+        self.drive()
+        self.prompt(task_id, message)
+        return task_id
+
+    def test_a_second_prompt_is_told_even_if_no_work_was_seen_between_them(self):
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                task_id = self.prompted("rm を許可?")
+                self.assertEqual(self.told(), (engine_module.NOTICES, ["確認の内容: rm を許可?"]))
+                if restarted:
+                    self.engine = self.start_engine()
+                self.prompt(task_id, "mv を許可?")
+                self.assertEqual(self.told(), (engine_module.NOTICES, ["確認の内容: mv を許可?"]))
+                self.assertEqual(self.store.task(task_id)["detail"], "確認の内容: mv を許可?")
+                self.complete(task_id)
+
+    def test_two_prompts_with_the_same_words_are_told_separately(self):
+        task_id = self.prompted("rm を許可?")
+        self.told()
+        self.prompt(task_id, "rm を許可?")
+        self.assertEqual(self.told(), (engine_module.NOTICES, ["確認の内容: rm を許可?"]))
+
+    def test_the_same_prompt_is_told_once_across_waits(self):
+        self.prompted("rm を許可?")
+        self.told()
+        for _ in range(3):
+            self.engine = self.start_engine()
+            self.assertEqual(self.told(), (engine_module.STALLED, []))
+
+    def test_the_same_prompt_is_not_told_again_after_a_question_is_answered(self):
+        task_id = self.prompted("rm を許可?")
+        self.told()
+        self.report(task_id, "ask", "どちら?")
+        self.assertEqual(self.told(), (engine_module.NOTICES, ["どちら?"]))
+        self.answer(task_id, "左")
+        self.assertEqual(self.told(), (engine_module.STALLED, []))
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.BLOCKED))
+        self.rest(task_id)
+        self.assertEqual(self.tab(task_id).received, ["左"])
+
+    def test_a_prompt_that_appears_after_another_problem_is_told(self):
+        task_id = self.add_task()
+        self.drive(65)
+        self.assertEqual(self.deliver(), [(task_id, model.NOT_STARTED)])
+        self.prompt(task_id, "フォルダを信頼?")
+        self.assertEqual(self.told(), (engine_module.NOTICES, ["確認の内容: フォルダを信頼?"]))
+        self.assertEqual(self.state(task_id), (model.ATTENTION, model.BLOCKED))
+
+    def test_an_untold_notice_is_dropped_once_its_prompt_is_gone(self):
+        task_id = self.prompted("rm を許可?")
+        self.engine.tick()
+        self.report(task_id)
+        self.tab(task_id).state = model.QUIET
+        self.engine = self.start_engine()
+        self.assertEqual(self.told(), (engine_module.ALL_DONE, []))
+
+    def test_an_untold_notice_gives_way_to_the_prompt_now_on_screen(self):
+        task_id = self.prompted("rm を許可?")
+        self.engine.tick()
+        self.prompt(task_id, "mv を許可?")
+        self.engine = self.start_engine()
+        self.assertEqual(self.told(), (engine_module.NOTICES, ["確認の内容: mv を許可?"]))
+        self.assertEqual(self.told(), (engine_module.STALLED, []))
+
+    def test_an_untold_notice_whose_prompt_is_still_there_is_told_by_the_next_wait(self):
+        self.prompted("rm を許可?")
+        self.engine.tick()
+        self.engine = self.start_engine()
+        self.assertEqual(self.told(), (engine_module.NOTICES, ["確認の内容: rm を許可?"]))
+
+    def test_a_failure_reported_during_a_known_prompt_is_told(self):
+        task_id = self.prompted("rm を許可?")
+        self.told()
+        self.report(task_id, "fail", "DB がない")
+        self.assertEqual(self.told(), (engine_module.NOTICES, ["DB がない"]))
+
     def test_blocked_after_reporting_done_is_announced_once(self):
         task_id = self.add_task(verify="make test")
         self.drive()

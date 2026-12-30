@@ -63,7 +63,7 @@ class Observe(RexCase):
 
     def test_a_running_program_reports_its_status(self):
         records = json.dumps({"records": [{"state": "blocked", "msg": "許可?"}]})
-        self.assertEqual(self.observe([0, '{"child": {"pid": 1}}', ""], [0, records, ""]), ("blocked", "許可?"))
+        self.assertEqual(self.observe([0, '{"child": {"pid": 1}}', ""], [0, records, ""])[:2], ("blocked", "許可?"))
 
     def test_other_failures_are_errors_not_gone(self):
         for process in ([4, "", "Error: no Rex server is running"], [0, "not json", ""], [3, "", "Error: other"]):

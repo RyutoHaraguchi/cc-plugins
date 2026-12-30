@@ -102,7 +102,7 @@ class Engine:
         self.spawn = spawn
         self.is_running = is_running
         self.find_agent_session = find_agent_session
-        self.observed: dict[tuple[str, int], tuple[str, float]] = {}
+        self.observed: dict[tuple[str, int], tuple[model.Observation, float]] = {}
         self.unattended_since: dict[str, float] = {}
         self.rex_failing_since: Optional[float] = None
         self.rex_error = ""
@@ -116,8 +116,10 @@ class Engine:
             self.clock.sleep(POLL_SECONDS)
 
     def outcome(self) -> Optional[Outcome]:
-        notices = self.store.undelivered_notices(self.run_id)
+        undelivered = self.store.undelivered_notices(self.run_id)
         tasks = self.store.tasks(self.run_id)
+        prompts = {task["id"]: self._last_observed(task)[0].prompt for task in tasks}
+        notices = [notice for notice in undelivered if notice["prompt"] in (None, prompts[notice["task_id"]])]
         if notices:
             asked = {notice["task_id"] for notice in notices if notice["kind"] == model.ASK}
             others_progress = any(self._can_progress(task) for task in tasks if task["id"] not in asked)
@@ -134,9 +136,9 @@ class Engine:
         if task["state"] in model.PROGRESSING:
             return True
         if task["state"] == model.ASKING:
-            return self._last_observed(task)[0] == model.WORKING
+            return self._last_observed(task)[0].state == model.WORKING
         if task["state"] == model.ATTENTION:
-            return self._last_observed(task)[0] in model.RESUMES_ON.get(task["reason"], ())
+            return self._last_observed(task)[0].state in model.RESUMES_ON.get(task["reason"], ())
         if task["state"] != model.WAITING or self.store.unmet_dependencies(task):
             return False
         return all(
@@ -266,24 +268,26 @@ class Engine:
                 overdue=deadline is not None and self.clock.now() >= deadline,
                 report=report["kind"] if report else None,
                 queued_input=self.store.has_input(task, "queued"),
+                new_prompt=observed.prompt is not None and observed.prompt != self.store.announced_prompt(task),
             )
         )
         self._apply(task, attempt, decision, observed, report)
 
     def _observe(self, task: Mapping[str, Any]) -> model.Observation:
         observed = observe_worker(self.store, self.rex, task)
-        if self._last_observed(task)[0] != observed.state:
-            self.observed[task["id"], task["attempt"]] = (observed.state, self.clock.now())
+        last, since = self._last_observed(task)
+        since = since if observed.state == last.state else self.clock.now()
+        self.observed[task["id"], task["attempt"]] = (observed, since)
         return observed
 
-    def _last_observed(self, task: Mapping[str, Any]) -> tuple[str, float]:
-        return self.observed.get((task["id"], task["attempt"]), ("", 0.0))
+    def _last_observed(self, task: Mapping[str, Any]) -> tuple[model.Observation, float]:
+        return self.observed.get((task["id"], task["attempt"]), (model.Observation(""), 0.0))
 
     def _is_settled(self, task: Mapping[str, Any], report: Optional[Mapping[str, Any]]) -> bool:
-        state, since = self._last_observed(task)
+        observed, since = self._last_observed(task)
         if report:
             since = max(since, report["created_at"])
-        return self.clock.now() - since >= model.SETTLE_SECONDS.get(state, 0)
+        return self.clock.now() - since >= model.SETTLE_SECONDS.get(observed.state, 0)
 
     def _apply(
         self,
@@ -309,7 +313,8 @@ class Engine:
             self._send(task, attempt["block_id"])
         else:
             detail = report["body"] if decision.reason == model.FAILED else self._detail(decision.reason, observed)
-            self.store.raise_attention(task, decision.reason, detail, decision.turn)
+            on_screen = observed.prompt if decision.reason == model.BLOCKED else None
+            self.store.raise_attention(task, decision.reason, detail, decision.turn, on_screen)
 
     @staticmethod
     def _detail(reason: str, observed: model.Observation) -> str:

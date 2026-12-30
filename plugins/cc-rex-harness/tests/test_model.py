@@ -46,6 +46,28 @@ class Classify(unittest.TestCase):
         self.assertEqual(model.classify(records).message, "許可?")
 
 
+    def test_a_prompt_without_a_message_shows_its_id(self):
+        blocked = {"state": "blocked", "id": "startup/trust"}
+        self.assertEqual(model.classify([blocked]).message, "startup/trust")
+        self.assertEqual(model.classify([{**blocked, "msg": "許可?"}]).message, "許可?")
+        self.assertEqual(model.classify([{"state": "done", "id": "turn"}]).message, "")
+
+    def test_a_prompt_is_the_same_only_while_its_record_is(self):
+        record = {"state": "blocked", "id": "a", "msg": "許可?", "updated_at": "2026-12-30T15:19:35.309178+09:00"}
+        prompt = model.classify([record]).prompt
+        self.assertEqual(model.classify([{**record, "owner": {"pid": 1}}]).prompt, prompt)
+        for change in ({"id": "b"}, {"msg": "別の許可?"}, {"updated_at": "2026-12-30T15:19:36.309178+09:00"}):
+            with self.subTest(change):
+                self.assertNotEqual(model.classify([{**record, **change}]).prompt, prompt)
+        self.assertIsNone(model.classify([{**record, "state": "working"}]).prompt)
+
+    def test_the_newest_of_several_prompts_is_the_one_on_screen(self):
+        old = {"state": "blocked", "id": "z", "updated_at": "2026-12-30T15:19:35.309178+09:00"}
+        new = {"state": "blocked", "id": "a", "updated_at": "2026-12-30T15:19:35.4+09:00"}
+        for records in ([old, new], [new, old]):
+            self.assertEqual(model.classify(records).message, "a")
+
+
 class Decide(unittest.TestCase):
     def test_running(self):
         running, starting, ended = model.RUNNING, model.STARTING, model.ENDED
@@ -97,6 +119,8 @@ class Decide(unittest.TestCase):
             ("blocked", "done and quiet", dict(turn=running, observed="quiet", settled=True, report="done"), ("resume", ended, None)),
             ("blocked", "done and gone", dict(turn=running, observed="gone", report="done"), ("resume", ended, None)),
             ("blocked", "worked again", dict(turn=running, observed="working"), ("resume", running, None)),
+            ("blocked", "another prompt", dict(turn=starting, observed="blocked", new_prompt=True), ("raise", starting, "blocked")),
+            ("not_started", "late prompt", dict(turn=starting, observed="blocked", new_prompt=True), ("raise", starting, "blocked")),
             ("blocked", "trust confirmed", dict(turn=starting, observed="quiet", settled=True), ("resume", starting, None)),
             ("not_started", "late start", dict(turn=starting, observed="working"), ("resume", running, None)),
             ("not_started", "still nothing", dict(turn=starting, observed="quiet", settled=True), ("stay", starting, None)),

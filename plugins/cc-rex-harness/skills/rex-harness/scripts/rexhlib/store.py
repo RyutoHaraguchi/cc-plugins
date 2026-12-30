@@ -13,7 +13,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequenc
 from . import model
 from .inbox import Entry
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCHEMA = f"""
 CREATE TABLE runs (
   id TEXT PRIMARY KEY CHECK (id NOT GLOB '*[^a-z0-9]*'),
@@ -116,8 +116,10 @@ CREATE TABLE notices (
   task_id TEXT NOT NULL REFERENCES tasks(id),
   kind TEXT NOT NULL,
   body TEXT NOT NULL,
+  prompt TEXT,
   created_at REAL NOT NULL,
-  delivered_at REAL
+  delivered_at REAL,
+  CHECK ((kind = '{model.BLOCKED}') = (prompt IS NOT NULL))
 );
 CREATE INDEX notices_undelivered ON notices(run_id) WHERE delivered_at IS NULL;
 """
@@ -377,14 +379,29 @@ class Store:
             raise Stale(seen["id"])
         return current
 
-    def _notify(self, task: Mapping[str, Any], kind: str, body: str) -> int:
+    def _notify(self, task: Mapping[str, Any], kind: str, body: str, prompt: Optional[str] = None) -> int:
         return self._insert(
-            "notices", run_id=task["run_id"], task_id=task["id"], kind=kind, body=body, created_at=self.now()
+            "notices",
+            run_id=task["run_id"],
+            task_id=task["id"],
+            kind=kind,
+            body=body,
+            prompt=prompt,
+            created_at=self.now(),
         )
 
-    def _raise_attention(self, task: Mapping[str, Any], reason: str, detail: str) -> None:
+    def announced_prompt(self, task: Mapping[str, Any]) -> Optional[str]:
+        notice = self._one(
+            "SELECT prompt FROM notices WHERE task_id = ? AND prompt IS NOT NULL ORDER BY id DESC LIMIT 1", task["id"]
+        )
+        return notice["prompt"] if notice else None
+
+    def _raise_attention(
+        self, task: Mapping[str, Any], reason: str, detail: str, prompt: Optional[str] = None
+    ) -> None:
         self._move(task["id"], model.ATTENTION, reason, detail)
-        self._notify(task, reason, detail)
+        if prompt is None or prompt != self.announced_prompt(task):
+            self._notify(task, reason, detail, prompt)
 
     def _handle_reports(self, task: Mapping[str, Any]) -> None:
         self._db.execute(
@@ -537,7 +554,14 @@ class Store:
         with self._write():
             self._set_turn(self._expect(seen), turn)
 
-    def raise_attention(self, seen: Mapping[str, Any], reason: str, detail: str, turn: Optional[str] = None) -> None:
+    def raise_attention(
+        self,
+        seen: Mapping[str, Any],
+        reason: str,
+        detail: str,
+        turn: Optional[str] = None,
+        prompt: Optional[str] = None,
+    ) -> None:
         with self._write():
             task = self._expect(seen)
             if turn is not None:
@@ -546,7 +570,7 @@ class Store:
                 self._mark_told(self.pending_report(task))
             if reason in (model.FAILED, model.EXITED):
                 self._handle_reports(task)
-            self._raise_attention(task, reason, detail)
+            self._raise_attention(task, reason, detail, prompt)
 
     def resume(self, seen: Mapping[str, Any], turn: str) -> None:
         with self._write():

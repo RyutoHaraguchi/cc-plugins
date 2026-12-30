@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
-from typing import Any, Iterable, Mapping, NamedTuple, Optional
+from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 WAITING = "waiting"
 LAUNCHING = "launching"
@@ -121,6 +122,7 @@ def check_transition(source: str, target: str) -> None:
 class Observation(NamedTuple):
     state: str
     message: str = ""
+    prompt: Optional[str] = None
 
 
 def reopens(report: str, state: str, reason: Optional[str]) -> bool:
@@ -129,11 +131,15 @@ def reopens(report: str, state: str, reason: Optional[str]) -> bool:
     return state in (ASKING, VERIFYING, APPROVAL)
 
 
-def classify(records: Iterable[Mapping[str, Any]]) -> Observation:
+def classify(records: Sequence[Mapping[str, Any]]) -> Observation:
+    blocked = [record for record in records if record.get("state") == BLOCKED]
+    if blocked:
+        newest = max(blocked, key=lambda record: record.get("updated_at") or "")
+        prompt = json.dumps([newest.get(key) for key in ("updated_at", "id", "msg")], ensure_ascii=False)
+        return Observation(BLOCKED, newest.get("msg") or newest.get("id") or "", prompt)
     messages = {record.get("state"): record.get("msg") or "" for record in records}
-    for state in (BLOCKED, WORKING):
-        if state in messages:
-            return Observation(state, messages[state])
+    if WORKING in messages:
+        return Observation(WORKING, messages[WORKING])
     return Observation(QUIET, next((text for text in messages.values() if text), ""))
 
 
@@ -146,6 +152,7 @@ class Situation(NamedTuple):
     report: Optional[str] = None
     queued_input: bool = False
     reason: Optional[str] = None
+    new_prompt: bool = False
 
 
 STAY = "stay"
@@ -194,6 +201,8 @@ def _decide_asking(now: Situation, turn: str) -> Decision:
 def _decide_attention(now: Situation, turn: str) -> Decision:
     if now.reason not in RESUMES_ON:
         return Decision(STAY, now.turn)
+    if now.new_prompt:
+        return Decision(RAISE, turn, BLOCKED)
     if now.observed == GONE:
         return Decision(RESUME, turn) if now.report else Decision(RAISE, turn, EXITED)
     if now.observed in RESUMES_ON[now.reason] and (now.observed != QUIET or now.settled):

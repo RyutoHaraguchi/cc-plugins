@@ -118,6 +118,8 @@ class Endless(Exception):
 
 @dataclass
 class Tab:
+    emissions = itertools.count()
+
     label: str
     command: list
     cwd: str
@@ -126,6 +128,14 @@ class Tab:
     message: str = ""
     alive: bool = True
     received: list = field(default_factory=list)
+
+    def __setattr__(self, name, value):
+        if name == "state":
+            self.updated_at = f"{next(self.emissions):09d}"
+        super().__setattr__(name, value)
+
+    def records(self):
+        return [{"state": self.state, "msg": self.message, "updated_at": self.updated_at}]
 
 
 class FakeRex:
@@ -176,7 +186,7 @@ class FakeRex:
         tab = self.tabs.get(block_id)
         if tab is None or not tab.alive:
             return model.Observation(model.GONE)
-        return model.Observation(tab.state, tab.message)
+        return model.classify(tab.records())
 
     def send(self, block_id, text):
         self._enter("send")
@@ -244,6 +254,9 @@ class EngineCase(StoreCase):
     def work(self, task_id):
         self.tab(task_id).state = model.WORKING
         self.drive()
+
+    def prompt(self, task_id, message):
+        self.tab(task_id).state, self.tab(task_id).message = model.BLOCKED, message
 
     def inbox(self, task_id):
         return inbox.folder(self.store.home, task_id, self.store.task(task_id)["attempt"])

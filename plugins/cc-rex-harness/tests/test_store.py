@@ -52,7 +52,7 @@ class Claims(StoreCase):
     def test_a_retried_task_starts_only_after_its_old_tab_is_closed(self):
         task_id = self.add_task(edits=False)
         self.launch(task_id)
-        self.store.raise_attention(self.store.task(task_id), model.BLOCKED, "")
+        self.store.raise_attention(self.store.task(task_id), model.NO_REPORT, "")
         self.store.retry(self.store.task(task_id), None)
         self.assertIsNone(self.claim(task_id))
         self.close_tab(task_id)
@@ -61,7 +61,7 @@ class Claims(StoreCase):
     def test_retry_from_an_outdated_view_is_refused(self):
         task_id = self.add_task()
         self.launch(task_id)
-        self.store.raise_attention(self.store.task(task_id), model.BLOCKED, "")
+        self.store.raise_attention(self.store.task(task_id), model.NO_REPORT, "")
         seen = self.store.task(task_id)
         self.store.resume(seen, model.RUNNING)
         with self.assertRaises((Conflict, Stale)):
