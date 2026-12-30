@@ -750,7 +750,7 @@ class Store:
         if reported or self.attempt(task_id, task["attempt"])["turn"] != model.STARTING:
             raise Conflict(f"task {task_id} の worker は、もう作業を始めています")
         if request["allowed_at"] is not None:
-            raise Conflict(f"task {task_id} のこの確認には、allow が一度操作しています。もう一度は操作しません")
+            raise Conflict("main に最後に伝えた確認には、allow が一度操作しています。もう一度は操作しません。別の確認が出ていれば、wait が伝えます")
         return request
 
     def begin_allow(self, seen: Mapping[str, Any]) -> None:

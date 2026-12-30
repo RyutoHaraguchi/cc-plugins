@@ -28,14 +28,14 @@ HINTS = {
     model.ASK: "rexh answer {id} '<回答>'",
     model.APPROVAL: "成果を確かめて rexh approve {id} か rexh reject {id} '<理由>'",
     model.INTEGRATE: "取り込んだら rexh integrated {id}",
-    model.BLOCKED: "フォルダの信頼を求める確認なら rexh allow {id} を試せる。それ以外と、allow が断った確認は、"
-    "タブ「{name}」でユーザーが答えると続く。続けられなければ rexh retry {id} か rexh cancel {id}",
+    model.BLOCKED: "タブ「{name}」でユーザーが答えると続く。続けられなければ rexh retry {id} か rexh cancel {id}",
     model.TURN_OPEN: "タブ「{name}」を確かめる。続けられなければ rexh retry {id} か rexh cancel {id}",
     model.VERIFY_FAILED: "rexh reject {id} '<直し方>'、rexh retry {id}、rexh cancel {id} のどれか",
     model.DEPENDENCY_CANCELLED: "rexh cancel {id}（必要なら依存先を変えて登録し直す）",
     model.REPORT_REJECTED: "タブ「{name}」で worker の様子を確かめる",
     model.REPORT_LATE: "rexh show {id} を見て、対応が要るか判断する",
 }
+TRUST_HINT = "フォルダの信頼を求める確認なので rexh allow {id} を試せる。allow が断ったら、" + HINTS[model.BLOCKED]
 DEFAULT_HINT = "rexh show {id} とタブ「{name}」を見て、rexh retry {id} か rexh cancel {id}"
 
 REPORT_REPLIES = {
@@ -137,8 +137,9 @@ def _task_text(store: Store, task: Mapping[str, Any]) -> str:
     return "\n".join([line, *(f"      待っているもの: {obstacle}" for obstacle in _obstacles(store, task))])
 
 
-def _hint(kind: str, task_id: str, name: str) -> str:
-    return "  → " + HINTS.get(kind, DEFAULT_HINT).format(id=task_id, name=name)
+def _hint(kind: str, body: Optional[str], task_id: str, name: str) -> str:
+    asks_trust = kind == model.BLOCKED and body in trust.TOLD
+    return "  → " + (TRUST_HINT if asks_trust else HINTS.get(kind, DEFAULT_HINT)).format(id=task_id, name=name)
 
 
 def _run_create(ctx: Context, args: argparse.Namespace) -> None:
@@ -297,7 +298,7 @@ def _notice_text(notice: Mapping[str, Any]) -> str:
     parts = [f"[{model.NOTICE_LABELS[notice['kind']]}] {notice['task_id']}（{notice['task_name']}）"]
     if notice["body"].strip():
         parts.append(_indent(notice["body"]))
-    parts.append(_hint(notice["kind"], notice["task_id"], notice["task_name"]))
+    parts.append(_hint(notice["kind"], notice["body"], notice["task_id"], notice["task_name"]))
     return "\n".join(parts)
 
 
@@ -315,7 +316,7 @@ def _unresolved_text(store: Store, task: Mapping[str, Any]) -> str:
     report = _last_report(store, task)
     body = task["detail"] if task["reason"] else report and report["body"]
     kind = task["reason"] or (model.ASK if task["state"] == model.ASKING else task["state"])
-    return "\n".join([line, *([_indent(body)] if body else []), _hint(kind, task["id"], task["name"])])
+    return "\n".join([line, *([_indent(body)] if body else []), _hint(kind, body, task["id"], task["name"])])
 
 
 def _release_hint(holder: Mapping[str, Any]) -> str:

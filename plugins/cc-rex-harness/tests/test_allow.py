@@ -309,12 +309,32 @@ class RefusedAfterTheFirstLook(AllowCase):
 
 
 class Notice(AllowCase):
-    def test_a_blocked_notice_names_the_command(self):
+    def twice(self):
+        for _ in range(2):
+            yield self.rexh("wait", "--run", self.run_id)[1]
+
+    def test_only_a_trust_prompt_names_the_command(self):
+        for agent in ("claude", "codex"):
+            with self.subTest(agent=agent):
+                task_id = self.begin(agent=agent)
+                self.show(task_id)
+                for out in self.twice():
+                    for part in (f"rexh allow {task_id}", "信頼", "ユーザー"):
+                        self.assertIn(part, out)
+                self.prompt(task_id, "approve Bash: date +%Y")
+                for out in self.twice():
+                    self.assertIn("approve Bash: date +%Y", out)
+                    self.assertIn("ユーザー", out)
+                    self.assertNotIn("rexh allow", out)
+                self.ok("cancel", task_id)
+
+    def test_an_untold_prompt_after_an_allowed_one_is_left_to_wait(self):
         task_id = self.begin()
-        self.show(task_id)
-        _, out = self.rexh("wait", "--run", self.run_id)
-        for part in (f"rexh allow {task_id}", "信頼", "ユーザー"):
-            self.assertIn(part, out)
+        terminal = self.told(task_id)
+        self.ok("allow", task_id)
+        self.prompt(task_id, "approve Bash: date +%Y")
+        self.refused(task_id, "main に最後に伝えた確認", "wait")
+        self.assertEqual(terminal.keys, ["down", "enter"])
 
 
 if __name__ == "__main__":

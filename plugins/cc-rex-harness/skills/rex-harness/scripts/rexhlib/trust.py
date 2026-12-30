@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import NamedTuple, Optional
 
+from . import model
+
 
 class TrustPrompt(NamedTuple):
     opened: str
@@ -35,6 +37,7 @@ CODEX_BODY = _flowing(
 )
 
 REX_MESSAGES = {"claude": "trust this folder", "codex": "startup/trust"}
+TOLD = {f"{model.PROMPT_LABEL}{message}" for message in REX_MESSAGES.values()}
 FORMS = {
     "claude": (
         Form(

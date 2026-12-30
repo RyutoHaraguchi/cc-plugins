@@ -317,7 +317,7 @@ class Engine:
     @staticmethod
     def _detail(reason: str, observed: model.Observation) -> str:
         return {
-            model.BLOCKED: f"確認の内容: {observed.message or '（不明。タブを見る）'}",
+            model.BLOCKED: f"{model.PROMPT_LABEL}{observed.message or '（不明。タブを見る）'}",
             model.NOT_STARTED: f"{model.START_SECONDS:g} 秒たっても作業が始まらない。初回設定やエラーで止まっていることがある",
             model.NO_REPORT: observed.message,
             model.TURN_OPEN: "裏で動かしたコマンドか subagent が残っていることがある。終われば自動で検証に進む",
