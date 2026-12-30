@@ -878,6 +878,17 @@ class Store:
     def unfinished_verifications(self) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM verifications WHERE finished_at IS NULL AND pid IS NOT NULL ORDER BY id")
 
+    def finished_verifications_with_log(self) -> list[sqlite3.Row]:
+        return self._all(
+            "SELECT verifications.*, tasks.state AS task_state"
+            " FROM verifications JOIN tasks ON tasks.id = verifications.task_id"
+            " WHERE finished_at IS NOT NULL AND log_path != '' ORDER BY verifications.id"
+        )
+
+    def record_log_removal(self, verification_id: int) -> None:
+        with self._write():
+            self._db.execute("UPDATE verifications SET log_path = '' WHERE id = ?", (verification_id,))
+
     def verification_wanted(self, verification_id: int) -> bool:
         return bool(
             self._one(

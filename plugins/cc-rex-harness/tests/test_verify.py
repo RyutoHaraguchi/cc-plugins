@@ -1,4 +1,6 @@
+import contextlib
 import fcntl
+import io
 import os
 import signal
 import subprocess
@@ -11,7 +13,7 @@ from unittest import mock
 
 from support import LIMIT, SCRIPTS, FakeRex, StoreCase, eventually
 
-from rexhlib import verify
+from rexhlib import logs, prompt, verify
 from rexhlib.engine import Engine
 from rexhlib.store import Store
 
@@ -82,6 +84,41 @@ class Results(VerifyCase):
         self.run_here(self.request("sleep 100 & echo $! > pid"))
         pid = self.pid_from("pid")
         eventually(lambda: not is_alive(pid))
+
+
+class BigLogs(VerifyCase):
+    WRITE = "yes 0123456789 | head -n 100; echo 最後; exit 3"
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(logs, "KEEP_BYTES", 300)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_only_the_end_is_left_when_the_result_is_recorded(self):
+        finish, sizes = Store.finish_verification, []
+
+        def measure(store, verification_id, *result):
+            sizes.append(Path(store.verification(verification_id)["log_path"]).stat().st_size)
+            finish(store, verification_id, *result)
+
+        with mock.patch.object(Store, "finish_verification", measure):
+            result = self.run_here(self.request(self.WRITE))
+        self.assertEqual((result["exit_code"], len(sizes)), (3, 1))
+        self.assertLessEqual(sizes[0], 300)
+        self.assertTrue(prompt.log_tail(result["log_path"]).endswith("0123456789\n最後"))
+
+    def test_a_failure_to_cut_keeps_the_result_and_the_log(self):
+        verification_id = self.request(self.WRITE)
+        log = Path(self.store.verification(verification_id)["log_path"])
+        Path(f"{log}.tmp").mkdir()
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            result = self.run_here(verification_id)
+        self.assertEqual((result["exit_code"], result["timed_out"]), (3, 0))
+        self.assertIsNotNone(result["finished_at"])
+        self.assertGreater(log.stat().st_size, 300)
+        self.assertIn(str(log), errors.getvalue())
 
 
 class Timeouts(VerifyCase):

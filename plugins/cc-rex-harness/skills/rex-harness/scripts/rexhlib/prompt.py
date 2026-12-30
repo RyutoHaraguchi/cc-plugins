@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import json
 import re
 import shlex
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
-from . import model
+from . import config, model
 from .inbox import plain_text
 
 NO_STYLE = "none"
@@ -22,15 +21,12 @@ class StyleError(Exception):
 
 
 def default_style(home: Path) -> str:
-    path = home / "config.json"
-    if not path.exists():
-        return NO_STYLE
     try:
-        style = json.loads(path.read_text(encoding="utf-8")).get("default_style", NO_STYLE)
-    except (OSError, ValueError, AttributeError) as error:
-        raise StyleError(f"{path} を読めません: {error}")
+        style = config.read(home, "default_style", NO_STYLE)
+    except config.ConfigError as error:
+        raise StyleError(error)
     if not isinstance(style, str):
-        raise StyleError(f"{path} の default_style が文字列ではありません")
+        raise StyleError(f"{config.location(home)} の default_style が文字列ではありません")
     return style
 
 
@@ -146,5 +142,5 @@ def rejection(text: str) -> str:
 def verification_failure(outcome: str, log_path: str) -> str:
     return (
         f"検証に通りませんでした（{outcome}）。直したら、もう一度 done を報告してください。\n\n"
-        f"出力の末尾:\n\n{_quoted(log_tail(log_path)) or '（出力なし）'}\n\n全文: {log_path}"
+        f"出力の末尾:\n\n{_quoted(log_tail(log_path)) or '（出力なし）'}\n\nログ: {log_path}"
     )

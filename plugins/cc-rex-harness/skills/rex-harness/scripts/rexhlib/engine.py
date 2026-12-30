@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional, Sequence
 
-from . import codex_sessions, inbox, model, prompt, verify, worktree
+from . import codex_sessions, inbox, logs, model, prompt, verify, worktree
 from .rexio import RexError, RexNotFound
 from .store import Stale, Store
 
@@ -213,14 +213,13 @@ class Engine:
         self.store.restart_verification(verification["id"], verification["pid"])
         self.spawn(self.store.home, verification["id"])
 
-    @staticmethod
-    def _verification_failure(task: Mapping[str, Any], verification: Mapping[str, Any]) -> Optional[str]:
+    def _verification_failure(self, task: Mapping[str, Any], verification: Mapping[str, Any]) -> Optional[str]:
         if verification["exit_code"] == 0:
             return None
         outcome = f"終了コード {verification['exit_code']}"
         if verification["timed_out"]:
             outcome = f"制限時間の {task['verify_timeout']:g} 秒を超えた"
-        return prompt.verification_failure(outcome, verification["log_path"])
+        return prompt.verification_failure(outcome, str(logs.location(self.store.home, verification)))
 
     def _reap_verification(self, verification: Mapping[str, Any]) -> None:
         if self.store.verification_wanted(verification["id"]) or self.is_running(self.store.home, verification["id"]):

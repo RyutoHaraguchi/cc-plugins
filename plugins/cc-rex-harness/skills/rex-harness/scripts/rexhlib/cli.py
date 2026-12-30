@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional, Sequence
 
-from . import engine, inbox, model, prompt, trust, verify, worktree
+from . import engine, inbox, logs, model, prompt, trust, verify, worktree
 from .rexio import Rex, RexError
 from .store import BranchTaken, Conflict, NotFound, Stale, Store, default_home
 
@@ -23,6 +23,12 @@ LOCK_RETRY_SECONDS = 0.1
 SCREEN_SECONDS = 5.0
 SCREEN_POLL_SECONDS = 0.2
 PASSED_ENVIRONMENT = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
+
+LOG_TEXTS = {
+    logs.TRUNCATED: "{path}（末尾の 10MB だけ残っている）",
+    logs.EXPIRED: "ログは保存期間が過ぎたため残っていない",
+    logs.MISSING: "{path}（ファイルが見つからない）",
+}
 
 HINTS = {
     model.ASK: "rexh answer {id} '<回答>'",
@@ -213,6 +219,8 @@ def _wait(ctx: Context, args: argparse.Namespace) -> int:
     with open(engine.wait_lock(ctx.store.home, run["id"]), "a") as lock:
         if not _take_lock(lock, ctx.clock, fcntl.LOCK_EX):
             return _fail(f"run {run['id']} の wait はもう動いています", EXIT_ALREADY_WAITING)
+        for warning in logs.clean(ctx.store):
+            print(f"rexh: {warning}", file=sys.stderr)
         _adopt_session(ctx, run)
         outcome = engine.Engine(ctx.store, ctx.rex, run["id"], clock=ctx.clock).wait()
         tasks = ctx.store.tasks(run["id"])
@@ -361,7 +369,8 @@ def _show(ctx: Context, args: argparse.Namespace) -> None:
             "exit_code": row["exit_code"],
             "timed_out": bool(row["timed_out"]),
             "finished": row["finished_at"] is not None,
-            "log_path": row["log_path"],
+            "log": logs.state(store.home, row),
+            "log_path": str(logs.location(store.home, row)) if row["log_path"] else None,
         }
         for row in store.verifications(task["id"])
     ]
@@ -390,7 +399,8 @@ def _show(ctx: Context, args: argparse.Namespace) -> None:
         state = {"sent": "送信済み", "unknown": "届いたか不明"}.get(row["state"], "未送信")
         lines += [f"  worker への連絡（試行 {row['attempt']}、{state}）:", _indent(row["body"])]
     for row in verifications:
-        lines.append(f"  検証（試行 {row['attempt']}、{_verification_text(row)}）: {row['log_path']}")
+        log = LOG_TEXTS.get(row["log"], "{path}").format(path=row["log_path"])
+        lines.append(f"  検証（試行 {row['attempt']}、{_verification_text(row)}）: {log}")
     ctx.show(data, "\n".join(lines))
 
 

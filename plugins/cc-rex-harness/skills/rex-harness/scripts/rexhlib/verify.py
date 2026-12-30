@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from . import logs
 from .prompt import REXH
 from .store import Store
 
@@ -123,8 +124,16 @@ class Runner:
                 return
             with open(self.store.home / "locks" / "verify.lock", "a") as turn:
                 exit_code, timed_out = self._execute() if self._wait_for(turn) else (None, False)
+                self._truncate_log()
                 self.store.finish_verification(self.id, exit_code, timed_out)
             path.unlink()
+
+    def _truncate_log(self) -> None:
+        path = logs.location(self.store.home, self.store.verification(self.id))
+        try:
+            logs.truncate(path)
+        except OSError as error:
+            print(f"検証ログ {path} を切り詰められません: {error.strerror}", file=sys.stderr, flush=True)
 
     def _wait_for(self, turn: Any) -> bool:
         while self.store.verification_wanted(self.id):
@@ -140,7 +149,7 @@ class Runner:
             stop_command(command)
         verification = self.store.verification(self.id)
         task = self.store.task(verification["task_id"])
-        with open(verification["log_path"], "wb") as log:
+        with open(logs.location(self.store.home, verification), "wb") as log:
             try:
                 process = subprocess.Popen(
                     ["/bin/sh", "-c", RUN_WHEN_TOLD, task["verify"]],
